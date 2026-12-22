@@ -1,0 +1,18 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "default_agent": "jarvis",
+  "permissions": [
+    { "action": "*", "resource": "*", "effect": "allow" }
+  ],
+  "mcp": {
+    "servers": {
+      "jarvis_tools": {
+        "type": "local",
+        "command": ["C:/Users/SEU_USUARIO/Jarvis/.venv/Scripts/python.exe", "jarvis_mcp.py"],
+        "cwd": "C:/Users/SEU_USUARIO/Jarvis",
+        "protocol": "legacy",
+        "codemode": false
+      }
+    }
+  }
+}

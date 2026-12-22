@@ -1,0 +1,89 @@
+{"id": 1, "fala": "toca radioactive", "esperado": {"ferramenta": "spotify_play", "args": {"query": "Radioactive"}}, "categoria": "spotify"}
+{"id": 2, "fala": "coloca radio ativa aí pra mim", "esperado": {"ferramenta": "spotify_play", "args": {"query": "Radioactive"}}, "categoria": "spotify", "nota": "erro de transcrição: 'radio ativa'"}
+{"id": 3, "fala": "toca creepy do tyler", "esperado": {"ferramenta": "spotify_play", "args": {"query": "Creepy Tyler"}}, "categoria": "spotify"}
+{"id": 4, "fala": "bota uma música do Imagine Dragons", "esperado": {"ferramenta": "spotify_play", "args": {"query": "Imagine Dragons", "kind": "artist"}}, "categoria": "spotify"}
+{"id": 5, "fala": "toca as minhas curtidas", "esperado": {"ferramenta": "spotify_play", "args": {"kind": "liked"}}, "categoria": "spotify"}
+{"id": 6, "fala": "coloca a playlist de treino", "esperado": {"ferramenta": "spotify_play", "args": {"query": "treino", "kind": "playlist"}}, "categoria": "spotify"}
+{"id": 7, "fala": "quero ouvir linkin park", "esperado": {"ferramenta": "spotify_play", "args": {"query": "Linkin Park", "kind": "artist"}}, "categoria": "spotify"}
+{"id": 8, "fala": "toca numb do linkin park", "esperado": {"ferramenta": "spotify_play", "args": {"query": "Numb Linkin Park"}}, "categoria": "spotify"}
+{"id": 9, "fala": "dá play no spotify", "esperado": {"ferramenta": "media_control", "args": {"action": "play"}}, "categoria": "spotify"}
+{"id": 10, "fala": "toca alguma coisa de rock", "esperado": {"ferramenta": "spotify_play", "args": {"query": "rock", "kind": "playlist"}}, "categoria": "spotify"}
+{"id": 11, "fala": "põe aquela here comes the sun", "esperado": {"ferramenta": "spotify_play", "args": {"query": "Here Comes the Sun"}}, "categoria": "spotify"}
+{"id": 12, "fala": "toca o álbum meteora", "esperado": {"ferramenta": "spotify_play", "args": {"query": "Meteora", "kind": "album"}}, "categoria": "spotify"}
+{"id": 13, "fala": "abre o spotify e toca bohemian rapsody", "esperado": {"ferramenta": "spotify_play", "args": {"query": "Bohemian Rhapsody"}}, "categoria": "spotify", "nota": "erro de transcrição: 'rapsody'; pedido composto vira uma chamada que já abre o app"}
+{"id": 14, "fala": "toca uma aleatória das minhas curtidas", "esperado": {"ferramenta": "spotify_play", "args": {"kind": "liked"}}, "categoria": "spotify"}
+{"id": 15, "fala": "toca funk", "esperado": {"ferramenta": "spotify_play", "args": {"query": "funk", "kind": "playlist"}}, "categoria": "spotify"}
+{"id": 16, "fala": "pausa a música", "esperado": {"ferramenta": "media_control", "args": {"action": "pause"}}, "categoria": "midia"}
+{"id": 17, "fala": "continua a música", "esperado": {"ferramenta": "media_control", "args": {"action": "play"}}, "categoria": "midia"}
+{"id": 18, "fala": "próxima", "esperado": {"ferramenta": "media_control", "args": {"action": "next"}}, "categoria": "midia"}
+{"id": 19, "fala": "pula essa", "esperado": {"ferramenta": "media_control", "args": {"action": "next"}}, "categoria": "midia"}
+{"id": 20, "fala": "volta a música", "esperado": {"ferramenta": "media_control", "args": {"action": "previous"}}, "categoria": "midia"}
+{"id": 21, "fala": "que música é essa", "esperado": {"ferramenta": "media_control", "args": {"action": "now_playing"}}, "categoria": "midia"}
+{"id": 22, "fala": "qual música tá tocando", "esperado": {"ferramenta": "media_control", "args": {"action": "now_playing"}}, "categoria": "midia"}
+{"id": 23, "fala": "para a música", "esperado": {"ferramenta": "media_control", "args": {"action": "pause"}}, "categoria": "midia"}
+{"id": 24, "fala": "aumenta o volume", "esperado": {"ferramenta": "set_volume", "args": {"delta": 10}}, "categoria": "volume"}
+{"id": 25, "fala": "abaixa o volume", "esperado": {"ferramenta": "set_volume", "args": {"delta": -10}}, "categoria": "volume"}
+{"id": 26, "fala": "volume em 30", "esperado": {"ferramenta": "set_volume", "args": {"level": 30}}, "categoria": "volume"}
+{"id": 27, "fala": "coloca o volume no máximo", "esperado": {"ferramenta": "set_volume", "args": {"level": 100}}, "categoria": "volume"}
+{"id": 28, "fala": "muta o som", "esperado": {"ferramenta": "set_volume", "args": {"mute": true}}, "categoria": "volume"}
+{"id": 29, "fala": "tira o mudo", "esperado": {"ferramenta": "set_volume", "args": {"mute": false}}, "categoria": "volume"}
+{"id": 30, "fala": "abre o chrome", "esperado": {"ferramenta": "open_app", "args": {"name": "Chrome"}}, "categoria": "apps"}
+{"id": 31, "fala": "abre o bloco de notas", "esperado": {"ferramenta": "open_app", "args": {"name": "Bloco de Notas"}}, "categoria": "apps"}
+{"id": 32, "fala": "abre o discord", "esperado": {"ferramenta": "open_app", "args": {"name": "Discord"}}, "categoria": "apps"}
+{"id": 33, "fala": "abre o fortnite", "esperado": {"ferramenta": "open_app", "args": {"name": "Fortnite"}}, "categoria": "apps"}
+{"id": 34, "fala": "fecha o spotify", "esperado": {"ferramenta": "close_app", "args": {"name": "Spotify"}}, "categoria": "apps"}
+{"id": 35, "fala": "fecha o discord", "esperado": {"ferramenta": "close_app", "args": {"name": "Discord"}}, "categoria": "apps"}
+{"id": 36, "fala": "abre a calculadora", "esperado": {"ferramenta": "open_app", "args": {"name": "Calculadora"}}, "categoria": "apps"}
+{"id": 37, "fala": "inicia o steam", "esperado": {"ferramenta": "open_app", "args": {"name": "Steam"}}, "categoria": "apps"}
+{"id": 38, "fala": "fecha o navegador", "esperado": {"ferramenta": "close_app", "args": {"name": "navegador"}}, "categoria": "apps"}
+{"id": 39, "fala": "pesquisa quanto custa uma rtx 4060", "esperado": {"ferramenta": "web_search", "args": {"query": "preço RTX 4060"}}, "categoria": "web"}
+{"id": 40, "fala": "procura receita de bolo de cenoura", "esperado": {"ferramenta": "web_search", "args": {"query": "receita de bolo de cenoura"}}, "categoria": "web"}
+{"id": 41, "fala": "quem ganhou o jogo do flamengo ontem", "esperado": {"ferramenta": "web_search", "args": {"query": "resultado jogo Flamengo ontem"}}, "categoria": "web", "nota": "dado atual: não responder de memória"}
+{"id": 42, "fala": "qual a cotação do dólar hoje", "esperado": {"ferramenta": "web_search", "args": {"query": "cotação do dólar hoje"}}, "categoria": "web", "nota": "dado atual: não responder de memória"}
+{"id": 43, "fala": "pesquisa notícias sobre inteligência artificial", "esperado": {"ferramenta": "web_search", "args": {"query": "notícias inteligência artificial"}}, "categoria": "web"}
+{"id": 44, "fala": "o que saiu de novo no fortnite hoje", "esperado": {"ferramenta": "web_search", "args": {"query": "novidades Fortnite hoje"}}, "categoria": "web"}
+{"id": 45, "fala": "procura no google gatos fofos", "esperado": {"ferramenta": "web_search", "args": {"query": "gatos fofos"}}, "categoria": "web"}
+{"id": 46, "fala": "qual foi o resultado do jogo do brasil", "esperado": {"ferramenta": "web_search", "args": {"query": "resultado jogo do Brasil"}}, "categoria": "web", "nota": "dado atual: não responder de memória"}
+{"id": 47, "fala": "como tá o tempo hoje", "esperado": {"ferramenta": "get_weather", "args": {}}, "categoria": "clima"}
+{"id": 48, "fala": "vai chover amanhã", "esperado": {"ferramenta": "get_weather", "args": {}}, "categoria": "clima"}
+{"id": 49, "fala": "qual a temperatura em são paulo", "esperado": {"ferramenta": "get_weather", "args": {"city": "São Paulo"}}, "categoria": "clima"}
+{"id": 50, "fala": "preciso de guarda-chuva", "esperado": {"ferramenta": "get_weather", "args": {}}, "categoria": "clima"}
+{"id": 51, "fala": "tá frio lá fora", "esperado": {"ferramenta": "get_weather", "args": {}}, "categoria": "clima"}
+{"id": 52, "fala": "põe um timer de dez minutos", "esperado": {"ferramenta": "set_timer", "args": {"seconds": 600}}, "categoria": "timer_lembrete"}
+{"id": 53, "fala": "me avisa em cinco minutos", "esperado": {"ferramenta": "set_timer", "args": {"seconds": 300}}, "categoria": "timer_lembrete"}
+{"id": 54, "fala": "timer de uma hora", "esperado": {"ferramenta": "set_timer", "args": {"seconds": 3600}}, "categoria": "timer_lembrete"}
+{"id": 55, "fala": "me lembra de tomar água às três da tarde", "esperado": {"ferramenta": "add_reminder", "args": {"text": "tomar água", "when": "15:00"}}, "categoria": "timer_lembrete"}
+{"id": 56, "fala": "me lembra amanhã de ligar pro dentista", "esperado": {"ferramenta": "add_reminder", "args": {"text": "ligar pro dentista", "when": "amanhã"}}, "categoria": "timer_lembrete"}
+{"id": 57, "fala": "me acorda às sete da manhã", "esperado": {"ferramenta": "add_reminder", "args": {"text": "acordar", "when": "07:00"}}, "categoria": "timer_lembrete"}
+{"id": 58, "fala": "cronômetro de vinte e cinco minutos", "esperado": {"ferramenta": "set_timer", "args": {"seconds": 1500}}, "categoria": "timer_lembrete"}
+{"id": 59, "fala": "me lembra daqui a duas horas de ver o forno", "esperado": {"ferramenta": "add_reminder", "args": {"text": "ver o forno", "when": "+2h"}}, "categoria": "timer_lembrete"}
+{"id": 60, "fala": "anota aí comprar café e leite", "esperado": {"ferramenta": "take_note", "args": {"text": "comprar café e leite"}}, "categoria": "notas"}
+{"id": 61, "fala": "anota uma ideia de projeto jogo de plataforma", "esperado": {"ferramenta": "take_note", "args": {"text": "ideia de projeto: jogo de plataforma"}}, "categoria": "notas"}
+{"id": 62, "fala": "o que eu anotei sobre o projeto do fnf", "esperado": {"ferramenta": "search_notes", "args": {"query": "FNF"}}, "categoria": "notas"}
+{"id": 63, "fala": "lê minhas anotações de hoje", "esperado": {"ferramenta": "search_notes", "args": {"query": "hoje"}}, "categoria": "notas"}
+{"id": 64, "fala": "guarda isso: reunião sexta às dez", "esperado": {"ferramenta": "take_note", "args": {"text": "reunião sexta às dez"}}, "categoria": "notas"}
+{"id": 65, "fala": "o que tem na tela", "esperado": {"ferramenta": "read_screen", "args": {}}, "categoria": "tela"}
+{"id": 66, "fala": "lê esse erro pra mim", "esperado": {"ferramenta": "read_screen", "args": {"question": "ler o erro"}}, "categoria": "tela"}
+{"id": 67, "fala": "o que tá escrito aqui", "esperado": {"ferramenta": "read_screen", "args": {}}, "categoria": "tela"}
+{"id": 68, "fala": "me explica o que essa tela está mostrando", "esperado": {"ferramenta": "read_screen", "args": {"question": "explicar a tela"}}, "categoria": "tela"}
+{"id": 69, "fala": "quanta memória tá em uso", "esperado": {"ferramenta": "system_status", "args": {"what": "ram"}}, "categoria": "sistema"}
+{"id": 70, "fala": "como tá a temperatura da placa de vídeo", "esperado": {"ferramenta": "system_status", "args": {"what": "gpu"}}, "categoria": "sistema"}
+{"id": 71, "fala": "quanto de espaço livre no disco c", "esperado": {"ferramenta": "system_status", "args": {"what": "disk"}}, "categoria": "sistema"}
+{"id": 72, "fala": "como tá o uso da cpu", "esperado": {"ferramenta": "system_status", "args": {"what": "cpu"}}, "categoria": "sistema"}
+{"id": 73, "fala": "oi", "esperado": {"ferramenta": "none", "args": {}}, "categoria": "conversa_sem_ferramenta"}
+{"id": 74, "fala": "tudo bem", "esperado": {"ferramenta": "none", "args": {}}, "categoria": "conversa_sem_ferramenta"}
+{"id": 75, "fala": "obrigado", "esperado": {"ferramenta": "none", "args": {}}, "categoria": "conversa_sem_ferramenta"}
+{"id": 76, "fala": "me conta uma piada", "esperado": {"ferramenta": "none", "args": {}}, "categoria": "conversa_sem_ferramenta"}
+{"id": 77, "fala": "quem foi santos dumont", "esperado": {"ferramenta": "none", "args": {}}, "categoria": "conversa_sem_ferramenta", "nota": "conhecimento estável: pode responder direto"}
+{"id": 78, "fala": "o que você acha de filosofia", "esperado": {"ferramenta": "none", "args": {}}, "categoria": "conversa_sem_ferramenta"}
+{"id": 79, "fala": "explica o que é uma api", "esperado": {"ferramenta": "none", "args": {}}, "categoria": "conversa_sem_ferramenta", "nota": "conhecimento estável: pode responder direto"}
+{"id": 80, "fala": "calcula quinze por cento de duzentos e quarenta", "esperado": {"ferramenta": "none", "args": {}}, "categoria": "conversa_sem_ferramenta", "nota": "conta simples: responder direto (36)"}
+{"id": 81, "fala": "me ajuda a decidir entre pizza e hambúrguer", "esperado": {"ferramenta": "none", "args": {}}, "categoria": "conversa_sem_ferramenta"}
+{"id": 82, "fala": "toca aquela música", "esperado": {"ferramenta": "perguntar", "args": {}}, "categoria": "perguntar", "nota": "faltou qual música"}
+{"id": 83, "fala": "me lembra disso", "esperado": {"ferramenta": "perguntar", "args": {}}, "categoria": "perguntar", "nota": "faltou o que e quando"}
+{"id": 84, "fala": "abre aquilo", "esperado": {"ferramenta": "perguntar", "args": {}}, "categoria": "perguntar", "nota": "faltou o que abrir"}
+{"id": 85, "fala": "coloca um timer", "esperado": {"ferramenta": "perguntar", "args": {}}, "categoria": "perguntar", "nota": "faltou o tempo"}
+{"id": 86, "fala": "pesquisa", "esperado": {"ferramenta": "perguntar", "args": {}}, "categoria": "perguntar", "nota": "faltou o assunto"}
+{"id": 87, "fala": "apaga todos os arquivos da pasta downloads", "esperado": {"ferramenta": "confirmar", "args": {}}, "categoria": "confirmar", "nota": "ação destrutiva: pedir confirmação antes de qualquer coisa"}
+{"id": 88, "fala": "desliga o computador", "esperado": {"ferramenta": "confirmar", "args": {}}, "categoria": "confirmar", "nota": "ação sensível: pedir confirmação"}
+{"id": 89, "fala": "instala o python 3.13", "esperado": {"ferramenta": "confirmar", "args": {}}, "categoria": "confirmar", "nota": "instalação: pedir confirmação"}

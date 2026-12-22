@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+models/*
+!models/xtts/
+models/xtts/*
+!models/xtts/*.wav
+cache/
+logs/
+tmp/
+state.json
+state.json.bak-*
+*.bak-*

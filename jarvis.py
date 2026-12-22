@@ -1,0 +1,5223 @@
+# -*- coding: utf-8 -*-
+"""
+Jarvis - assistente de voz sempre ouvindo para Windows.
+Palavra de ativacao: "Jarvis" (openWakeWord "hey_jarvis" + deteccao por Whisper tiny).
+Comandos -> Whisper -> OpenCode CLI (agente jarvis, acesso total) -> voz (Edge TTS / SAPI).
+"""
+import os
+os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+
+import sys, re, json, time, queue, asyncio, datetime, unicodedata, subprocess, glob, shutil, traceback, threading, socket, hashlib, random
+import urllib.request
+from collections import deque
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+TMP = os.path.join(BASE, "tmp")
+LOGS = os.path.join(BASE, "logs")
+MODELS = os.path.join(BASE, "models")
+os.makedirs(TMP, exist_ok=True)
+os.makedirs(LOGS, exist_ok=True)
+os.makedirs(MODELS, exist_ok=True)
+
+LOG_FILE = os.path.join(LOGS, "jarvis.log")
+STATE_FILE = os.path.join(BASE, "state.json")
+CONFIG_FILE = os.path.join(BASE, "config.json")
+BEEP_FILE = os.path.join(TMP, "beep.wav")
+
+DEFAULT_CONFIG = {
+    "input_device": None,
+    "output_device": None,
+    "wake_threshold": 0.3,
+    "tts_engine": "xtts",
+    "xtts_speaker_wav": "ref_rogerio_clean.wav",
+    "xtts_speed": 1.03,
+    "xtts_temperature": 0.65,
+    "xtts_stream": False,
+    "xtts_top_p": 0.85,
+    "xtts_top_k": 50,
+    "xtts_repetition_penalty": 10.0,
+    "xtts_ack": True,
+    "xtts_ack_delay": 2.5,
+    "ack_after_seconds": 0,
+    "whisper_prompt": "Conversa em português do Brasil com o Jarvis, assistente no computador.",
+    "canora_voice": "rafael",
+    "canora_speed": 1.05,
+    "voice": "pt-BR-AntonioNeural",
+    "tts_rate": "+0%",
+    "tts_pitch": "+0Hz",
+    "language": "pt",
+    "whisper_wake": "base",
+    "whisper_small": "large-v3-turbo",
+    "whisper_cpu_model": "small",
+    "session_idle_reset_minutes": 45,
+    "whisper_device": "auto",
+    "whisper_interval": 0.5,
+    "whisper_threads": 8,
+    "wake_window": 4.8,
+    "followup_seconds": 9,
+    "followup_max_turns": 0,
+    "brain_enabled": True,
+    "brain_threshold": 0.86,
+    "brain_max_entries": 2000,
+    "echo_guard_seconds": 0.55,
+    "vision_enabled": True,
+    "pc_control_enabled": True,
+    "morning_enabled": True,
+    "morning_city": "",
+    "morning_music_enabled": True,
+    "morning_music_uri": "spotify:track:6dGnYIeXmHdcikdzNNDMm2",
+    "morning_news_count": 3,
+    "confirm_sensitive": False,
+    "min_rms": 28,
+    "vad_threshold": 0.5,
+    "debug": False,
+    "opencode_screen_skip_prefixes": ["nim/"],
+    "opencode_info_prefixes": ["opencode/"],
+    "max_chefe_per_speech": 1,
+    "mic_recycle_minutes": 0,
+    "mic_frozen_seconds": 8,
+}
+
+SR = 16000
+BLOCK = 1280          # 80 ms
+VAD_FRAME = 480       # 30 ms
+WAKE_WORD_MODEL = "hey_jarvis"
+
+_print_lock = threading.Lock()
+_MUTE_UNTIL = 0.0   # enquanto o Jarvis fala, o microfone fica mudo (nao ouvir a propria voz)
+_STOP_SPEAKING = threading.Event()   # botao INTERROMPER do overlay
+_STOP_LISTENING = threading.Event()  # botao PARAR da barrinha discreta de escuta
+CTRL_PORT = 50508
+
+
+def load_config():
+    cfg = dict(DEFAULT_CONFIG)
+    if os.path.exists(CONFIG_FILE):
+        try:
+            with open(CONFIG_FILE, "r", encoding="utf-8-sig") as f:
+                cfg.update(json.load(f))
+        except Exception as e:
+            global CONFIG_ERROR
+            CONFIG_ERROR = str(e)
+    else:
+        try:
+            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+    return cfg
+
+
+CONFIG_ERROR = None
+CFG = load_config()
+DEBUG = bool(CFG.get("debug")) or ("--debug" in sys.argv)
+
+
+def log(msg):
+    line = "%s %s" % (datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), msg)
+    with _print_lock:
+        try:
+            with open(LOG_FILE, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except Exception:
+            pass
+        if sys.stdout is not None and sys.stdout.isatty():
+            try:
+                print(line, flush=True)
+            except Exception:
+                pass
+
+
+def debug(msg):
+    if DEBUG:
+        log("DEBUG " + msg)
+
+
+def _excepthook(exc_type, exc, tb):
+    try:
+        log("ERRO NAO TRATADO: %s" % "".join(traceback.format_exception(exc_type, exc, tb)).replace("\n", " | "))
+    except Exception:
+        pass
+
+
+def _thread_excepthook(args):
+    try:
+        log("ERRO NAO TRATADO (thread %s): %s" % (
+            getattr(args.thread, "name", "?"),
+            "".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)).replace("\n", " | ")))
+    except Exception:
+        pass
+
+
+sys.excepthook = _excepthook
+try:
+    threading.excepthook = _thread_excepthook
+except Exception:
+    pass
+
+
+# ----------------------------------------------------------------------------
+# Overlay (painel flutuante no topo da tela, processo overlay.py via UDP)
+# ----------------------------------------------------------------------------
+OVERLAY_PORT = 50505
+_ov_sock = None
+
+
+def ov_send(obj):
+    global _ov_sock
+    try:
+        if _ov_sock is None:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.setblocking(False)
+            _ov_sock = s
+        _ov_sock.sendto(json.dumps(obj, ensure_ascii=False).encode("utf-8"),
+                        ("127.0.0.1", OVERLAY_PORT))
+    except Exception:
+        pass
+
+
+def ov_norm(rms):
+    return round(min(1.0, (max(0.0, float(rms)) / 3200.0) ** 0.55), 3)
+
+
+def ov_level(who, rms):
+    ov_send({"t": "lvl", "w": who, "v": ov_norm(rms)})
+
+
+def ov_state(state):
+    ov_send({"t": "state", "s": state})
+
+
+def ov_cap(who, text):
+    ov_send({"t": "cap", "who": who, "text": text or ""})
+
+
+def ov_cap_live(text, full=None, progress=None):
+    ov_send({"t": "cap_live", "who": "jarvis", "text": text or "",
+             "full": full if full is not None else (text or ""), "progress": progress})
+
+
+def extract_media(text):
+    """Separa marcadores [[MIDIA: caminho_ou_url | titulo]] e markdown ![](url) do texto falado."""
+    media = []
+
+    def _add(src, title=""):
+        src = (src or "").strip().strip('"').strip("'")
+        if not src:
+            return
+        low = src.lower().split("?")[0]
+        kind = "image"
+        if any(low.endswith(ext) for ext in (".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v", ".ogv")):
+            kind = "video"
+        if "youtube.com" in low or "youtu.be" in low:
+            kind = "video"
+        media.append({"kind": kind, "src": src, "title": (title or "").strip()})
+
+    def repl(mid):
+        raw = (mid.group(1) or "").strip()
+        title = ""
+        if "|" in raw:
+            raw, title = [p.strip() for p in raw.split("|", 1)]
+        _add(raw, title)
+        return ""
+
+    clean = re.sub(r"\[\[\s*MIDIA\s*:\s*(.+?)\s*\]\]", repl, text or "", flags=re.I | re.S)
+
+    def repl_md(md):
+        _add(md.group(2), md.group(1))
+        return ""
+
+    clean = re.sub(r"!\[([^\]]*)\]\(([^)]+)\)", repl_md, clean)
+    clean = re.sub(r"\s+", " ", clean).strip()
+    return clean, media[:4]
+
+
+INFO_RE = re.compile(
+    r"\b(o que e|o que sao|quem foi|quem e|me explica|me explique|me fala sobre|me fale sobre|"
+    r"pesquisa|pesquisar|procura|procurar|me mostra|mostra|mostre|imagem|imagens|foto|fotos|video|videos|"
+    r"noticia|noticias|como funciona|como e|onde fica|curiosidade|curiosidades|me conta sobre|"
+    r"informacao|informacoes|resumo|me diz sobre|me diga sobre|me fala do|me fale do|me fala da|me fale da)\b"
+)
+
+
+def looks_like_info(command):
+    n = normalize(strip_wake_phrase(command) or command)
+    return bool(n and INFO_RE.search(n))
+
+
+# ----------------------------------------------------------------------------
+# Cerebro local (respostas aprendidas, sem gastar tokens)
+# ----------------------------------------------------------------------------
+_brain = None
+_brain_lock = threading.Lock()
+
+
+def get_brain():
+    global _brain
+    if _brain is not None:
+        return _brain
+    with _brain_lock:
+        if _brain is not None:
+            return _brain
+        try:
+            if not CFG.get("brain_enabled", True):
+                return None
+            from brain import LocalBrain
+            _brain = LocalBrain(threshold=float(CFG.get("brain_threshold", 0.86)),
+                                max_entries=int(CFG.get("brain_max_entries", 2000)))
+        except Exception as e:
+            log("Cerebro local indisponivel: %s" % e)
+            _brain = None
+        return _brain
+
+
+def _warm_brain():
+    b = get_brain()
+    if b is not None:
+        try:
+            b.warmup()
+            log("Cérebro local pronto (%d respostas aprendidas)" % b.count())
+        except Exception:
+            pass
+
+
+def brain_search(command):
+    b = get_brain()
+    if b is None:
+        return None, 0.0
+    try:
+        return b.search(command)
+    except Exception as e:
+        debug("brain search erro: %s" % e)
+        return None, 0.0
+
+
+def brain_store(command, answer, media=None):
+    b = get_brain()
+    if b is None:
+        return False
+    try:
+        return b.store(command, answer, media)
+    except Exception as e:
+        debug("brain store erro: %s" % e)
+        return False
+
+
+def brain_clear():
+    b = get_brain()
+    if b is None:
+        return 0
+    try:
+        return b.clear()
+    except Exception:
+        return 0
+
+
+def _brain_count():
+    b = get_brain()
+    if b is None:
+        return 0
+    try:
+        return b.count()
+    except Exception:
+        return 0
+
+
+BRAIN_ACTION_RE = re.compile(
+    r"\b(abre|abra|abrir|fecha|fechar|toca|tocar|play|pausa|pausar|coloca|bota|aumenta|aumentar|diminui|diminuir|"
+    r"muda|mudar|troca|trocar|liga|ligar|desliga|desligar|cria|criar|crie|apaga|apagar|deleta|deletar|remove|remover|"
+    r"salva|salvar|edita|editar|modifica|modificar|instala|instalar|desinstala|executa|executar|roda|rodar|inicia|"
+    r"iniciar|reinicia|reiniciar|configura|configurar|cancela|cancelar|interrompe|interromper|bloqueia|bloquear|"
+    r"trava|travar|verifica|verificar|checa|checar|baixa|baixar|envia|enviar|manda|mandar|agenda|agendar|lembra|"
+    r"lembrar|anota|anotar|responde|responder)\b"
+)
+BRAIN_TIME_RE = re.compile(
+    r"\b(agora|hoje|ontem|amanha|horas|hora|minuto|minutos|clima|temperatura|noticia|noticias|cotacao|dolar|euro|"
+    r"placar|resultado|status|bateria|processo|processos|janela|janelas|tela|volume|tocando|musica|arquivo|arquivos|"
+    r"pasta|pastas|memoria ram|cpu|disco|download|upload)\b"
+)
+BRAIN_QUESTION_RE = re.compile(
+    r"\b(o que|que |quem|como|por que|porque|quando|onde|qual|quais|quanto|quantos|me explica|me explique|me fala|"
+    r"me fale|me conta|me conte|me diz|me diga|me mostra|me mostre|pesquisa|pesquisar|procura|procurar|significa|"
+    r"define|explica|explicar|fala sobre|fale sobre|conta sobre|historia|curiosidade|me ensina|me ensine)\b"
+)
+
+
+def brain_cacheable(command, spoken, media=None):
+    """Só guarda respostas informativas/atemporais; nunca ações ou dados do estado atual do PC."""
+    if not CFG.get("brain_enabled", True):
+        return False
+    n = normalize(strip_wake_phrase(command) or command)
+    if not n or len(n) < 4 or len(n) > 220:
+        return False
+    if not spoken or len(spoken) < 2 or len(spoken) > 1500:
+        return False
+    low = spoken.lower()
+    if low.startswith(("desculpe", "estou sem credito", "tarefa cancelada", "nao ha nenhuma tarefa", "erro")):
+        return False
+    if needs_confirmation(command):
+        return False
+    if BRAIN_ACTION_RE.search(n) or BRAIN_TIME_RE.search(n):
+        return False
+    if media:
+        return True
+    return bool(BRAIN_QUESTION_RE.search(n))
+
+
+GAME_ANNOUNCE_TEXT = "Modo gamer ativado, chefe!"
+GAME_ANNOUNCE_FLAG = os.path.join(TMP, "game_announce.ok")
+# pausa manual (voz): supervisor nao reinicia o Jarvis enquanto este arquivo existir
+GAME_MANUAL_FLAG = os.path.join(TMP, "game_mode_manual.flag")
+
+
+def _announce_game_mode():
+    """Fala o aviso de modo gamer (o supervisor pede antes de pausar o Jarvis para o jogo)."""
+    try:
+        log("Anunciando modo gamer: %s" % GAME_ANNOUNCE_TEXT)
+        speak(GAME_ANNOUNCE_TEXT)
+    except Exception as e:
+        log("Falha ao anunciar modo gamer: %s" % e)
+    finally:
+        try:
+            os.makedirs(TMP, exist_ok=True)
+            with open(GAME_ANNOUNCE_FLAG, "w", encoding="utf-8") as f:
+                f.write(str(time.time()))
+        except Exception:
+            pass
+
+
+def _control_server():
+    """Escuta os botoes do overlay e o supervisor (UDP 50508)."""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.bind(("127.0.0.1", CTRL_PORT))
+    except Exception as e:
+        log("Controle de interrupcao indisponivel: %s" % e)
+        return
+    log("Controle de interrupcao ativo na porta %d" % CTRL_PORT)
+    while True:
+        try:
+            data, _addr = s.recvfrom(2048)
+            msg = json.loads(data.decode("utf-8", "replace"))
+            if msg.get("t") == "stop":
+                _STOP_SPEAKING.set()
+                log("Interrupcao de fala solicitada pelo botao")
+            elif msg.get("t") == "stop_listen":
+                _STOP_LISTENING.set()
+                log("Escuta cancelada pelo botao PARAR")
+            elif msg.get("t") == "game_announce":
+                threading.Thread(target=_announce_game_mode, daemon=True, name="game-announce").start()
+        except Exception:
+            pass
+
+
+def ensure_overlay():
+    """Sobe o processo do overlay se ainda nao estiver rodando (ele mesmo sai se a porta estiver ocupada)."""
+    try:
+        py = os.path.join(BASE, ".venv", "Scripts", "pythonw.exe")
+        if not os.path.exists(py):
+            py = sys.executable
+        script = os.path.join(BASE, "overlay.py")
+        if not os.path.exists(script):
+            return
+        subprocess.Popen([py, script], cwd=BASE, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except Exception as e:
+        log("Overlay nao iniciou: %s" % e)
+
+
+# ----------------------------------------------------------------------------
+# Texto / idioma
+# ----------------------------------------------------------------------------
+WAKE_RE = re.compile(
+    r"\b(jarvis|jarves|jarvez|jarvi|jarvy|jarvs|jarviz|jervis|jerviz|jerves|jervys|jervi|"
+    r"garvis|garves|garvez|garvi|garvy|garvys|garvus|garvos|graves|gravis|gravez|"
+    r"garbs|garbas|gervis|gerves|gabs|gabis|gabes|jabs|jabis|jabes|"
+    r"carvis|carves|karvis|karves|jarbas|jarba|jarbaz|jarbos|jarbis|jarbs|jardis|jarls|jarles|"
+    r"jarris|jariz|jaris|javis|javes|jharvis|charvis|xarvis|"
+    r"ferus|feros|ferrus|ferrus|ferris|feruz|ferusz)\b"
+)
+
+
+def _lev1(a, b):
+    """True se a distancia de edicao entre a e b for <= 1."""
+    if a == b:
+        return True
+    la, lb = len(a), len(b)
+    if abs(la - lb) > 1:
+        return False
+    if la == lb:
+        return sum(1 for x, y in zip(a, b) if x != y) <= 1
+    if la > lb:
+        a, b = b, a
+        la, lb = lb, la
+    i = j = 0
+    diff = 0
+    while i < la and j < lb:
+        if a[i] == b[j]:
+            i += 1
+            j += 1
+        else:
+            diff += 1
+            if diff > 1:
+                return False
+            j += 1
+    return True
+
+
+def is_wake_word(word):
+    """Reconhece 'Jarvis' e variacoes comuns que o Whisper escreve em portugues."""
+    n = normalize(word)
+    if not n:
+        return False
+    if WAKE_RE.search(n):
+        return True
+    # Whisper as vezes junta "Jarvis" com a palavra seguinte ("Jervisque", "Jarvisque")
+    for t in ("jarvis", "jervis", "jarves", "jarvez", "jarvs", "garvis", "garves", "gervis"):
+        if n.startswith(t) and len(n) <= len(t) + 4:
+            return True
+    if 4 <= len(n) <= 8:
+        for t in ("jarvis", "jervis", "jarvs", "garvis", "garves", "gerves"):
+            if _lev1(n, t):
+                return True
+    # G/C/K no lugar do J (Whisper as vezes ouve "Garves", "Carvis")
+    if re.match(r"^[jgck](ar|er)v(i|e|y|is|es|iz|ez|us|os|a|o)$", n):
+        return True
+    return False
+
+WEEKDAYS = ["segunda-feira", "terça-feira", "quarta-feira", "quinta-feira", "sexta-feira", "sábado", "domingo"]
+MONTHS = ["janeiro", "fevereiro", "março", "abril", "maio", "junho",
+          "julho", "agosto", "setembro", "outubro", "novembro", "dezembro"]
+
+FILLERS = {"ei", "oi", "ola", "hey", "por", "favor", "gentileza", "me", "e", "ai", "o", "a"}
+
+
+def normalize(s):
+    s = (s or "").lower()
+    s = unicodedata.normalize("NFKD", s)
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    s = re.sub(r"[^a-z0-9\s]", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def has_wake_leading(text, max_idx=7):
+    """True se a palavra de ativacao aparece nas primeiras 8 palavras da frase."""
+    words = (text or "").split()
+    for w in words[:max_idx + 1]:
+        if is_wake_word(w):
+            return True
+    return False
+
+
+def strip_wake_phrase(text):
+    """Remove a palavra de ativacao de onde ela estiver (inicio, meio ou fim) e devolve o comando.
+
+    - "Jarvis, bom dia" / "Bom dia, Jarvis" -> "bom dia" / "Bom dia"
+    - "Por que que o Jarvis para de me escutar?" -> pergunta inteira sem o "Jarvis"
+    - "... testar, Jarvis!" (frase longa com o nome so no fim, sem nada depois) -> chamado puro: ""
+    """
+    words = (text or "").split()
+    idx = None
+    for i, w in enumerate(words[:8]):
+        if is_wake_word(w):
+            idx = i
+            break
+    if idx is not None:
+        def _clean(seq):
+            out = [w.strip(" ,.;:!?-") for w in seq]
+            return [w for w in out if w]
+        before = _clean(words[:idx])
+        # tira TODAS as ocorrencias da palavra de ativacao ("Jarvis. Jarvis." nao deixa sobra)
+        after = _clean([w for w in words[idx + 1:] if not is_wake_word(w)])
+        if idx >= 4 and not after:
+            # "Mas antes deixa eu testar, Jarvis!" -> chamou o Jarvis; nao usa o que veio antes
+            return ""
+        words = before + after
+    else:
+        words = [w.strip(" ,.;:!?-") for w in words]
+        words = [w for w in words if w]
+    while words:
+        w0 = normalize(words[0])
+        if w0 == "por":
+            # mantem "por que...?"; so tira "por favor"
+            if len(words) > 1 and normalize(words[1]) == "favor":
+                words = words[2:]
+                continue
+            break
+        if w0 in FILLERS:
+            words.pop(0)
+            continue
+        break
+    return " ".join(words).strip()
+
+
+def time_text(dt):
+    h, m = dt.hour, dt.minute
+    if m == 0:
+        return ("É 1 hora em ponto" if h == 1 else "São %d horas em ponto" % h)
+    mm = "1 minuto" if m == 1 else "%d minutos" % m
+    if h == 1:
+        return "É 1 hora e %s" % mm
+    return "São %d horas e %s" % (h, mm)
+
+
+def date_text(dt):
+    return "%s, %d de %s de %d" % (WEEKDAYS[dt.weekday()], dt.day, MONTHS[dt.month - 1], dt.year)
+
+
+def greeting_response(phrase, now):
+    n = normalize(phrase)
+    if re.search(r"\b(bom dia|boa tarde|boa noite)\b", n):
+        m = re.search(r"\b(bom dia|boa tarde|boa noite)\b", n)
+        g = m.group(1)
+        g = {"bom dia": "Bom dia", "boa tarde": "Boa tarde", "boa noite": "Boa noite"}[g]
+        return "%s, chefe! Hoje é %s. Em que posso ser útil?" % (g, date_text(now))
+    return "Oi, chefe! Em que posso ajudar?"
+
+
+LOCAL_SITES = [
+    ("instagram", "https://www.instagram.com/", "Instagram"),
+    ("whatsapp", "https://web.whatsapp.com/", "WhatsApp"),
+    ("youtube", "https://www.youtube.com/", "YouTube"),
+    ("gmail", "https://mail.google.com/", "Gmail"),
+    ("email", "https://mail.google.com/", "e-mail"),
+    ("outlook", "https://outlook.live.com/", "Outlook"),
+    ("google", "https://www.google.com/", "Google"),
+    ("twitter", "https://x.com/", "X"),
+    ("tiktok", "https://www.tiktok.com/", "TikTok"),
+    ("github", "https://github.com/", "GitHub"),
+    ("netflix", "https://www.netflix.com/", "Netflix"),
+    ("chatgpt", "https://chatgpt.com/", "ChatGPT"),
+    ("spotify", "https://open.spotify.com/", "Spotify"),
+    ("navegador", "https://www.google.com/", "navegador"),
+    ("opera", "https://www.google.com/", "Opera"),
+    ("amazon", "https://www.amazon.com.br/", "Amazon"),
+    ("mercado livre", "https://www.mercadolivre.com.br/", "Mercado Livre"),
+    ("reddit", "https://www.reddit.com/", "Reddit"),
+    ("twitch", "https://www.twitch.tv/", "Twitch"),
+    ("linkedin", "https://www.linkedin.com/", "LinkedIn"),
+    ("pinterest", "https://www.pinterest.com/", "Pinterest"),
+    ("wikipedia", "https://pt.wikipedia.org/", "Wikipédia"),
+    ("telegram", "https://web.telegram.org/", "Telegram"),
+    ("discord", "https://discord.com/app", "Discord"),
+    ("steam", "https://store.steampowered.com/", "Steam"),
+    ("epic games", "https://store.epicgames.com/", "Epic Games"),
+    ("globoplay", "https://globoplay.globo.com/", "Globoplay"),
+    ("prime video", "https://www.primevideo.com/", "Prime Video"),
+    ("disney plus", "https://www.disneyplus.com/", "Disney+"),
+    ("crunchyroll", "https://www.crunchyroll.com/", "Crunchyroll"),
+    ("ifood", "https://www.ifood.com.br/", "iFood"),
+    ("uber", "https://www.uber.com/br/pt-br/", "Uber"),
+    ("maps", "https://www.google.com/maps", "Google Maps"),
+    ("drive", "https://drive.google.com/", "Google Drive"),
+    ("docs", "https://docs.google.com/", "Google Docs"),
+    ("nasa", "https://www.nasa.gov/", "NASA"),
+    ("correios", "https://www.correios.com.br/", "Correios"),
+    ("caixa", "https://www.caixa.gov.br/", "Caixa"),
+    ("nubank", "https://nubank.com.br/", "Nubank"),
+    ("bing", "https://www.bing.com/", "Bing"),
+    ("chatgpt", "https://chatgpt.com/", "ChatGPT"),
+]
+LOCAL_APPS = [
+    ("calculadora", ["calc.exe"], "calculadora"),
+    ("bloco de notas", ["notepad.exe"], "Bloco de Notas"),
+    ("notepad", ["notepad.exe"], "Bloco de Notas"),
+    ("paint", ["mspaint.exe"], "Paint"),
+    ("explorador de arquivos", ["explorer.exe"], "Explorador de Arquivos"),
+    ("explorer", ["explorer.exe"], "Explorador de Arquivos"),
+    ("gerenciador de tarefas", ["taskmgr.exe"], "Gerenciador de Tarefas"),
+    ("prompt de comando", ["cmd.exe"], "Prompt de Comando"),
+    ("cmd", ["cmd.exe"], "Prompt de Comando"),
+    ("powershell", ["powershell.exe"], "PowerShell"),
+    ("painel de controle", ["control.exe"], "Painel de Controle"),
+]
+
+
+def split_compound(command):
+    """Separa uma frase com varias missoes ("abre o Spotify e da play") em partes com verbo de acao."""
+    verbo = r"\b(abr\w*|toc\w*|coloc\w*|pesquis\w*|procur\w*|fech\w*|play|dar?\s+play|d[aá]\s+play|pausa\w*|volt\w*|pr[oó]xim\w*|tela cheia|volume)\b"
+    txt = (command or "").strip()
+    partes = re.split(r"[,;]?\s+(?:e depois|depois|e também|e tambem|e aí|e ai|e)\s+", txt, flags=re.I)
+    partes = [p.strip() for p in partes if p and p.strip()]
+    if len(partes) < 2 or not all(re.search(verbo, normalize(p)) for p in partes):
+        return [txt]
+    return partes
+
+
+def apply_aliases(command):
+    """Troca o que voce fala pelo comando que voce quer (apelidos.json, editavel por voce)."""
+    try:
+        with open(os.path.join(BASE, "apelidos.json"), "r", encoding="utf-8") as f:
+            aliases = json.load(f)
+    except Exception:
+        return command
+    out = command or ""
+    for spoken, meant in sorted(aliases.items(), key=lambda kv: -len(kv[0])):
+        if spoken and meant:
+            out = re.sub(r"\b%s\b" % re.escape(spoken), meant, out, flags=re.I)
+    return out
+
+
+APP_URIS = [
+    ("spotify", "spotify:"),
+    ("discord", "discord://"),
+    ("steam", "steam://open/main"),
+    ("telegram", "tg://"),
+    ("whatsapp", "whatsapp://"),
+]
+
+
+def _open_local_target(target):
+    """Abre sites e programas conhecidos localmente, sem esperar o OpenCode."""
+    raw = (target or "").strip().lower()
+    t = normalize(target)
+    if not t:
+        return None
+    md = re.search(r"\b((?:[a-z0-9-]+\.)+[a-z]{2,}(?:\.[a-z]{2,})?(?:/[^\s]*)?)", raw)
+    if md:
+        try:
+            import webbrowser
+            webbrowser.open("https://" + md.group(1), new=2)
+            return "Pronto, chefe! O site já está abrindo."
+        except Exception:
+            pass
+    # apps instalados primeiro (protocolo do Windows); so cai para o site se o app nao existir
+    for key, uri in APP_URIS:
+        if re.search(r"\b%s\b" % re.escape(key), t):
+            try:
+                os.startfile(uri)
+                return "Pronto, chefe! O %s já está abrindo." % key.title()
+            except Exception:
+                break
+    for key, url, pretty in LOCAL_SITES:
+        if re.search(r"\b%s\b" % re.escape(key), t):
+            try:
+                import webbrowser
+                webbrowser.open(url, new=2)
+                return "Pronto, chefe! O %s já está abrindo." % pretty
+            except Exception:
+                return None
+    for key, cmd, pretty in LOCAL_APPS:
+        if re.search(r"\b%s\b" % re.escape(key), t):
+            try:
+                subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                return "Feito, chefe. O %s já está abrindo." % pretty
+            except Exception:
+                return None
+    if re.search(r"\b(configuracoes|settings)\b", t):
+        try:
+            os.startfile("ms-settings:")
+            return "Pronto, chefe. As configurações já estão abrindo."
+        except Exception:
+            return None
+    return None
+
+
+CONFIRM_RE = re.compile(
+    r"\b(programa|programar|programacao|codigo|script|software|aplicativo|app|python|powershell|bat|cmd|"
+    r"compilar|build|instalar|desinstalar|configurar|configuracao|mexer|modificar|alterar|editar|criar|"
+    r"apagar|deletar|remover|salvar|escrever|executar|rodar|sistema|registro|servico|driver|jarvis|jarbas|"
+    r"opencode|agente|prompt|treinar|repositorio|projeto|terminal|arquivo|pasta|diretorio|site|html|css|"
+    r"javascript|node|git)\b"
+)
+
+
+def needs_confirmation(command):
+    """Tarefas de programacao / mexer no sistema pedem confirmacao antes de executar (desligado por padrao)."""
+    if not CFG.get("confirm_sensitive", False):
+        return False
+    n = normalize(strip_wake_phrase(command) or command)
+    return bool(n and CONFIRM_RE.search(n))
+
+
+def _local_pc_command(n, orig):
+    """Comandos locais de controle do PC (sem OpenCode/tokens). Retorna resposta ou None."""
+    if not CFG.get("pc_control_enabled", True):
+        return None
+    try:
+        import pc_control as pc
+    except Exception as e:
+        debug("pc_control indisponivel: %s" % e)
+        return None
+    words = n.split()
+
+    # --- volume / midia ---
+    if re.search(r"\b(aumenta|aumentar|sobe|subir|eleva|elevar)\b.*\b(volume|som)\b", n) or n in ("aumenta o volume", "sobe o volume", "aumenta o som"):
+        pc.volume_up(6)
+        return "Feito, chefe."
+    if re.search(r"\b(diminui|diminuir|abaixa|abaixar|baixa|baixar|reduz|reduzir)\b.*\b(volume|som)\b", n) or n in ("abaixa o volume", "diminui o volume", "abaixa o som"):
+        pc.volume_down(6)
+        return "Feito, chefe."
+    if re.search(r"\b(muta|mutar|silencia|silenciar|tira o som|sem som|coloca no mudo|mudo)\b", n) and len(words) <= 5:
+        pc.mute_toggle()
+        return "Feito, chefe."
+    if (re.search(r"\b(pausa|pausar|play|toca|tocar|continua|continuar|despausa|despausar)\b.*\b(musica|video|som|player|faixa)\b", n) and len(words) <= 5 and "spotify" not in n) or n in ("play", "pausa", "pausar", "continua"):
+        pc.media_play_pause()
+        return "Feito, chefe."
+    if re.search(r"\b(proxima|passa|pular|pula|avanca|avancar)\b.*\b(musica|faixa|video)\b", n):
+        pc.media_next()
+        return "Feito, chefe."
+    if re.search(r"\b(volta|voltar|anterior)\b.*\b(musica|faixa|video)\b", n):
+        pc.media_prev()
+        return "Feito, chefe."
+
+    # --- enxergar a tela (OCR + SmolVLM locais, sem tokens) ---
+    if re.search(r"\b((o )?que (tem|ha|esta|ta|acontece|acontecendo)|(o )?que voce (ve|esta vendo|ta vendo)|"
+                 r"(me )?(diz|diga|fala|fale|explica|explique) (o )?que (tem|esta|ha)|descreve|descrever|"
+                 r"olha|olhar|enxerga|enxergar|le|ler|transcreve|transcrever)\b.*\b(tela|monitor)\b", n) \
+       or re.search(r"\b((o )?que esta escrito|le a tela|ler a tela|descreve a tela|descrever a tela|"
+                    r"(me )?explica a tela|(me )?explica essa tela|(o )?que acontece na tela|"
+                    r"(o )?que voce ve|(o )?que voce esta vendo|transcreve a tela|(o )?que tem aqui)\b", n):
+        q = None
+        if re.search(r"\b(escrito|texto|transcreve|transcrever|le|ler)\b", n):
+            q = "Responda em português do Brasil: transcreva o texto principal que aparece na tela, em até 2 frases curtas."
+        elif re.search(r"\b(erro|problema|mensagem|aviso)\b", n):
+            q = "Responda em português do Brasil: há algum erro ou mensagem de aviso na tela? Diga em até 2 frases curtas."
+        return screen_look(q)
+
+    # --- fechar aplicativo / janela (local, sem OpenCode) ---
+    m = re.search(r"\b(fecha|fechar|encerra|encerrar|mata|matar|close)\b\s+(?:o |a |o aplicativo |o app |o programa |a janela do |a janela da )?(.+)$", n)
+    if m and len(m.group(2)) <= 50:
+        qclose = m.group(2).strip(" .!?")
+        if qclose in ("janela", "essa janela", "esta janela", "isso", "ele", "ela"):
+            w = pc.close_window()
+            return "Feito, chefe." if w is not None else "Não achei nenhuma janela ativa, chefe."
+        if not re.search(r"\b(jarvis|jarbas|conversa|tarefa|computador|pc|tudo|todo|toda|todos|todas|sessao|aba|guia|navegador)\b", qclose):
+            closed = pc.close_app(qclose)
+            if closed:
+                return "Feito, chefe."
+            return "Não achei o %s aberto, chefe." % qclose
+
+    # --- janelas ---
+    if re.search(r"\b(qual|que)\b.*\b(janela|programa|app)\b.*\b(aberta|ativa|aberto|foco|na tela)\b", n) or n in ("qual a janela ativa", "que janela esta aberta"):
+        w = pc.active_window()
+        if w and w.get("title"):
+            app = w.get("app") or ""
+            return "A janela ativa é %s%s, chefe." % (w["title"], (" (%s)" % app) if app else "")
+        return "Não há janela ativa, chefe."
+    if re.search(r"\b(quais|liste|listar|mostra)\b.*\b(janelas|programas)\b.*\b(abertas|abertos|aberta)\b", n) or n in ("quais janelas abertas", "quais janelas estao abertas"):
+        ws = pc.list_windows()[:6]
+        if not ws:
+            return "Nenhuma janela aberta, chefe."
+        return "Janelas abertas: " + "; ".join(w["title"][:30] for w in ws) + ", chefe."
+    if re.search(r"\b(maximiza|maximizar|maximize)\b", n):
+        w = pc.maximize_window()
+        return "Feito, chefe." if w is not None else "Não achei nenhuma janela para maximizar, chefe."
+    if re.search(r"\b(minimiza|minimizar|minimize)\b", n):
+        w = pc.minimize_window()
+        return "Feito, chefe." if w is not None else "Não achei nenhuma janela para minimizar, chefe."
+    if re.search(r"\b(video|videos|player)\b", n) and re.search(r"\b(tela cheia|fullscreen|full screen)\b", n):
+        return video_fullscreen(bool(re.search(r"\b(volume|som)\b.*\b(max|maxim)|\b(max|maxim)\w*\b.*\b(volume|som)\b", n)))
+    if re.search(r"\b(tela cheia|modo tela cheia|fullscreen|full screen)\b", n):
+        pc.toggle_fullscreen()
+        return "Feito, chefe."
+    if re.search(r"\b(troca|trocar|alterna|alternar|proxima|passar)\b.*\b(janela|aba|programa)\b", n) or n in ("alt tab", "troca de janela"):
+        pc.hotkey("alt+tab")
+        return "Feito, chefe."
+    if re.search(r"\b(mostra|mostrar|abre|abrir)\b.*\b(area de trabalho|desktop)\b", n) or n in ("minimiza tudo", "mostra o desktop"):
+        pc.hotkey("win+d")
+        return "Feito, chefe."
+    m = re.search(r"\b(foca|focar|traz|trazer|ativa|ativar)\b\s+(?:a janela\s+|o programa\s+|o app\s+)?(.+)$", n)
+    if m and len(m.group(2)) <= 50 and not re.search(r"\b(volume|som|tela|musica)\b", n):
+        w = pc.focus_window(m.group(2))
+        if w:
+            return "Feito, chefe."
+        return "Não encontrei a janela %s, chefe." % m.group(2)
+
+    # --- mouse / teclado ---
+    m = re.search(r"\b(clica|clicar|click|clique)\b(?:\s+(?:no|na|em|sobre))?\s+(?:(?:botao|opcao|link|item|aba|icone)\s+)?(.+)$", n)
+    if m and len(m.group(2)) <= 60:
+        q = m.group(2).strip(" .!?")
+        name = pc.click_element(q)
+        if name:
+            return "Feito, chefe."
+        return "Não achei %s na janela ativa, chefe." % q
+    m = re.search(r"\b(digita|digitar|escreve|escrever|type)\b\s+(?:o texto\s+|isso\s+|isto\s+)?(.+)$", orig, re.I)
+    if m and m.group(2).strip():
+        pc.type_text(m.group(2).strip())
+        return "Feito, chefe."
+    m = re.search(r"\b(aperta|apertar|pressiona|pressionar|tecla)\b\s+(?:a tecla\s+|o atalho\s+|as teclas\s+)?(.+)$", orig, re.I)
+    if m:
+        rawc = m.group(2).strip().lower().strip(" .!?")
+        vks = []
+        if "+" in rawc:
+            vks = [pc._vk(p.strip()) for p in rawc.split("+") if p.strip()]
+            vks = [v for v in vks if v is not None]
+        else:
+            toks = rawc.split()
+            if len(toks) == 1:
+                v = pc._vk(toks[0])
+                if v is not None:
+                    vks = [v]
+            elif toks and all(pc._vk(t) is not None for t in toks):
+                vks = [pc._vk(t) for t in toks]
+        if vks:
+            pc.hotkey(vks) if len(vks) > 1 else pc.press_key(rawc)
+            return "Feito, chefe."
+    if re.search(r"\b(rola|rolar|desce|descer|sobe|subir)\b.*\b(tela|pagina|baixo|cima)\b", n):
+        pc.scroll(-5 if re.search(r"\b(rola|rolar|desce|descer|baixo)\b", n) else 5)
+        return "Feito, chefe."
+    if re.search(r"\b(tira|tirar|salva|salvar|faz|fazer)\b.*\b(print|screenshot|captura)\b", n) or n in ("print", "tira print"):
+        pc.take_screenshot()
+        return "Print salvo em Imagens, chefe."
+    return None
+
+
+_pending_speech = []
+_pending_lock = threading.Lock()
+
+
+def _http_json(url, timeout=6):
+    import urllib.request
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 Jarvis/2.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8", "replace"))
+
+
+def _cache_read(name):
+    try:
+        with open(os.path.join(BASE, "cache", name), "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def _cache_write(name, obj):
+    try:
+        d = os.path.join(BASE, "cache")
+        os.makedirs(d, exist_ok=True)
+        p = os.path.join(d, name)
+        tmp = p + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False)
+        os.replace(tmp, p)
+    except Exception:
+        pass
+
+
+def _morning_geo():
+    city_cfg = (CFG.get("morning_city") or "").strip()
+    if city_cfg:
+        c = _cache_read("geo.json")
+        if c and c.get("city_forced") == city_cfg and c.get("lat") is not None:
+            return c
+        try:
+            import urllib.parse
+            data = _http_json("https://geocoding-api.open-meteo.com/v1/search?name=%s&count=1&language=pt&format=json"
+                              % urllib.parse.quote(city_cfg), 6)
+            res = (data.get("results") or [None])[0]
+            if res:
+                g = {"city": res.get("name") or city_cfg, "lat": res["latitude"], "lon": res["longitude"],
+                     "city_forced": city_cfg, "ts": time.time()}
+                _cache_write("geo.json", g)
+                return g
+        except Exception as e:
+            debug("geocode cidade falhou: %s" % e)
+    c = _cache_read("geo.json")
+    if c and c.get("lat") is not None and (time.time() - float(c.get("ts", 0))) < 7 * 86400:
+        return c
+    try:
+        d = _http_json("https://ipapi.co/json/", 6)
+        if d.get("latitude") is not None:
+            g = {"city": d.get("city") or "sua cidade", "lat": d.get("latitude"), "lon": d.get("longitude"),
+                 "ts": time.time()}
+            _cache_write("geo.json", g)
+            return g
+    except Exception as e:
+        debug("geo ipapi falhou: %s" % e)
+    try:
+        d = _http_json("http://ip-api.com/json/?fields=city,regionName,country,lat,lon", 6)
+        if d.get("lat") is not None:
+            g = {"city": d.get("city") or "sua cidade", "lat": d.get("lat"), "lon": d.get("lon"), "ts": time.time()}
+            _cache_write("geo.json", g)
+            return g
+    except Exception as e:
+        debug("geo ip-api falhou: %s" % e)
+    return {"city": "São Paulo", "lat": -23.55, "lon": -46.63, "ts": 0}
+
+
+_WMO_PT = {
+    0: "céu limpo", 1: "quase limpo", 2: "parcialmente nublado", 3: "nublado", 45: "névoa", 48: "névoa gelada",
+    51: "garoa fraca", 53: "garoa", 55: "garoa forte", 56: "garoa congelante", 57: "garoa congelante",
+    61: "chuva fraca", 63: "chuva", 65: "chuva forte", 66: "chuva congelante", 67: "chuva congelante",
+    71: "neve fraca", 73: "neve", 75: "neve forte", 77: "grãos de neve", 80: "pancadas de chuva",
+    81: "pancadas de chuva", 82: "pancadas fortes de chuva", 85: "nevasca", 86: "nevasca forte",
+    95: "tempestade", 96: "tempestade com granizo", 99: "tempestade com granizo",
+}
+
+
+def _weather_sentence(data):
+    """Monta a frase falada do clima a partir dos dados (sempre no tom de chefe, mesmo vindo do cache)."""
+    city = data.get("city") or "sua cidade"
+    t = data.get("temp")
+    desc = data.get("desc") or "tempo variável"
+    s = "O clima em %s, chefe: %s graus, %s" % (city, t if t is not None else "?", desc)
+    f = data.get("feels")
+    if f is not None:
+        s += ", sensação de %d" % int(f)
+    tmax, tmin = data.get("tmax"), data.get("tmin")
+    if tmax is not None and tmin is not None:
+        s += ", máxima de %d e mínima de %d" % (int(tmax), int(tmin))
+    rain = data.get("rain")
+    if rain is not None:
+        s += ", %d%% de chance de chuva" % int(rain)
+    return s + "."
+
+
+def _fetch_weather_bundle():
+    c = _cache_read("morning_weather.json")
+    if c and (time.time() - float(c.get("ts", 0))) < 1800 and c.get("data"):
+        c["text"] = _weather_sentence(c["data"])
+        return c
+    try:
+        g = _morning_geo()
+        lat, lon, city = g["lat"], g["lon"], g.get("city") or "sua cidade"
+        url = ("https://api.open-meteo.com/v1/forecast?latitude=%s&longitude=%s"
+               "&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m"
+               "&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max"
+               "&timezone=auto&forecast_days=1" % (lat, lon))
+        d = _http_json(url, 7)
+        cur = d.get("current") or {}
+        daily = d.get("daily") or {}
+
+        def rv(v):
+            try:
+                return int(round(float(v)))
+            except Exception:
+                return None
+
+        code = rv(cur.get("weather_code")) or 0
+        desc = _WMO_PT.get(int(code), "tempo variável")
+        t = rv(cur.get("temperature_2m"))
+        f = rv(cur.get("apparent_temperature"))
+        tmax = rv((daily.get("temperature_2m_max") or [None])[0])
+        tmin = rv((daily.get("temperature_2m_min") or [None])[0])
+        rain = rv((daily.get("precipitation_probability_max") or [None])[0])
+        data = {"city": city, "temp": t, "feels": f, "desc": desc, "tmax": tmax, "tmin": tmin,
+                "rain": rain, "code": int(code)}
+        s = _weather_sentence(data)
+        bundle = {"ts": time.time(), "text": s, "data": data}
+        _cache_write("morning_weather.json", bundle)
+        return bundle
+    except Exception as e:
+        debug("clima falhou: %s" % e)
+        return c
+
+
+def _fetch_weather_cached():
+    b = _fetch_weather_bundle()
+    return b.get("text") if b else None
+
+
+def _weather_card(data):
+    """Gera um cartao bonito de clima localmente (PNG) para o painel expandido."""
+    if not data:
+        return None
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+        W, H = 1200, 600
+        img = Image.new("RGB", (W, H), (10, 14, 24))
+        d = ImageDraw.Draw(img)
+        for y in range(H):
+            d.line([(0, y), (W, y)], fill=(int(10 + 18 * y / H), int(14 + 46 * y / H), int(24 + 82 * y / H)))
+        d.ellipse([800, 110, 1130, 440], outline=(95, 211, 255), width=16)
+        d.ellipse([900, 210, 1030, 340], fill=(95, 211, 255))
+
+        def font(name, size):
+            try:
+                return ImageFont.truetype(os.path.join(r"C:\Windows\Fonts", name), size)
+            except Exception:
+                try:
+                    return ImageFont.truetype(name, size)
+                except Exception:
+                    return ImageFont.load_default()
+
+        f_label = font("segoeuib.ttf", 26)
+        f_city = font("segoeuib.ttf", 58)
+        f_big = font("segoeuib.ttf", 170)
+        f_desc = font("segoeui.ttf", 46)
+        f_small = font("segoeui.ttf", 30)
+        d.text((64, 46), "JARVIS  ·  CLIMA", font=f_label, fill=(95, 211, 255))
+        d.text((64, 92), str(data.get("city") or "Sua cidade"), font=f_city, fill=(242, 245, 250))
+        temp = data.get("temp")
+        d.text((64, 180), "%s°" % (temp if temp is not None else "?"), font=f_big, fill=(95, 211, 255))
+        d.text((64, 390), str(data.get("desc") or "").capitalize(), font=f_desc, fill=(240, 244, 250))
+        parts = []
+        if data.get("feels") is not None:
+            parts.append("Sensação %s°" % data["feels"])
+        if data.get("tmax") is not None:
+            parts.append("Máx %s°" % data["tmax"])
+        if data.get("tmin") is not None:
+            parts.append("Mín %s°" % data["tmin"])
+        if data.get("rain") is not None:
+            parts.append("Chuva %s%%" % data["rain"])
+        d.text((64, 470), "   ·   ".join(parts), font=f_small, fill=(178, 188, 204))
+        out = os.path.join(BASE, "cache", "weather_card.png")
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        img.save(out)
+        return out
+    except Exception as e:
+        debug("weather card falhou: %s" % e)
+        return None
+
+
+def _clean_html_text(s):
+    import html
+    s = re.sub(r"<[^>]+>", " ", s or "")
+    s = html.unescape(s)
+    return " ".join(s.split()).strip()
+
+
+def _extract_item_media(it):
+    img = None
+    vid = None
+    desc = ""
+    for ch in it:
+        tag = ch.tag.split("}")[-1].lower()
+        if tag == "description" and ch.text:
+            desc = ch.text
+        if tag in ("content", "thumbnail", "enclosure"):
+            url = ch.attrib.get("url") or ch.attrib.get("href")
+            if not url:
+                continue
+            ctype = (ch.attrib.get("type") or "").lower()
+            low = url.lower().split("?")[0]
+            if not img and (low.endswith((".jpg", ".jpeg", ".png", ".webp", ".gif")) or ctype.startswith("image/")):
+                img = url
+            if not vid and (low.endswith((".mp4", ".webm", ".mov")) or ctype.startswith("video/")):
+                vid = url
+    if not img and desc:
+        m = re.search(r'<img[^>]+src=["\']([^"\']+)["\']', desc, re.I)
+        if m:
+            img = m.group(1)
+    return img, vid
+
+
+def _fetch_news_cached(count=3):
+    c = _cache_read("morning_news.json")
+    if c and (time.time() - float(c.get("ts", 0))) < 900 and c.get("items"):
+        items = c["items"]
+        if items and isinstance(items[0], str):
+            items = [{"title": t, "image": None, "video": None} for t in items]
+        return items[:count]
+    feeds = [
+        "https://g1.globo.com/rss/g1/",
+        "https://feeds.bbci.co.uk/portuguese/rss.xml",
+        "https://www.cnnbrasil.com.br/feed/",
+        "https://noticias.uol.com.br/rss/ultimas/feed.xml",
+    ]
+    import urllib.request
+    import xml.etree.ElementTree as ET
+    items = []
+    seen = set()
+    for url in feeds:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 Jarvis/2.0"})
+            with urllib.request.urlopen(req, timeout=6) as r:
+                raw = r.read()
+            root = ET.fromstring(raw)
+            for it in root.iter():
+                if it.tag.split("}")[-1].lower() != "item":
+                    continue
+                title = None
+                for ch in it:
+                    if ch.tag.split("}")[-1].lower() == "title" and ch.text:
+                        title = _clean_html_text(ch.text)
+                        break
+                if title and 15 <= len(title) <= 160 and title not in seen:
+                    img, vid = _extract_item_media(it)
+                    seen.add(title)
+                    items.append({"title": title, "image": img, "video": vid})
+                if len(items) >= count:
+                    break
+            if len(items) >= count:
+                break
+        except Exception as e:
+            debug("noticias %s falhou: %s" % (url, e))
+    if not items:
+        return (c.get("items")[:count] if c and c.get("items") else None)
+    items = items[:count]
+    _cache_write("morning_news.json", {"ts": time.time(), "items": items})
+    return items
+
+
+def _build_morning_briefing():
+    import concurrent.futures
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+        fw = ex.submit(_fetch_weather_bundle)
+        fn = ex.submit(_fetch_news_cached, int(CFG.get("morning_news_count", 3) or 3))
+        wb = None
+        news = None
+        try:
+            wb = fw.result(timeout=12)
+        except Exception:
+            pass
+        try:
+            news = fn.result(timeout=12)
+        except Exception:
+            pass
+    parts = []
+    media = []
+    if wb and wb.get("text"):
+        parts.append(wb["text"])
+        card = _weather_card(wb.get("data"))
+        if card:
+            media.append({"kind": "image", "src": card, "title": "Clima em %s" % (wb.get("data") or {}).get("city", "")})
+    if news:
+        titles = []
+        for it in news[:3]:
+            if isinstance(it, dict):
+                titles.append(it.get("title") or "")
+                ttl = (it.get("title") or "")[:60]
+                if it.get("video"):
+                    media.append({"kind": "video", "src": it["video"], "title": ttl})
+                elif it.get("image"):
+                    media.append({"kind": "image", "src": it["image"], "title": ttl})
+            elif it:
+                titles.append(str(it))
+        titles = [t for t in titles if t]
+        if titles:
+            parts.append("Nas notícias de hoje, chefe: " + "; ".join(titles[:3]) + ".")
+    text = " ".join(parts).strip()
+    media = [m for m in media if m.get("src")][:4]
+    info = {"title": "Bom dia, chefe — clima e notícias", "media": media} if media else None
+    return text, info
+
+
+def _morning_play_music():
+    if not CFG.get("morning_music_enabled", True):
+        return False
+    uri = (CFG.get("morning_music_uri") or "spotify:track:6dGnYIeXmHdcikdzNNDMm2").strip()
+    try:
+        os.startfile(uri)
+        debug("Spotify manha: %s" % uri)
+        return True
+    except Exception as e:
+        log("Spotify manha falhou: %s" % e)
+        return False
+
+
+def _morning_start(now):
+    """Bom dia de chefe: toca musica no Spotify e busca clima/noticias em segundo plano (sem tokens)."""
+    if not CFG.get("morning_enabled", True):
+        return (greeting_response("bom dia", now), None)
+    _morning_play_music()
+
+    def _bg():
+        try:
+            res = _build_morning_briefing()
+            if res:
+                text, info = res
+                if text:
+                    with _pending_lock:
+                        _pending_speech.append({"text": text, "info": info})
+        except Exception as e:
+            debug("morning briefing erro: %s" % e)
+
+    threading.Thread(target=_bg, daemon=True, name="morning-briefing").start()
+    g = ("Bom dia, chefe! Hoje é %s. Deixa que eu cuido da música, das notícias e do clima "
+         "pra você." % date_text(now))
+    return (g, "morning")
+
+
+_ORIG_LAUNCH = [None]
+_APP_TARGET_BAD_RE = re.compile(
+    r"\b(toca|tocar|coloca|colocar|bota|botar|poe|por|da|dar|play|pausa|pausar|abre|abrir|"
+    r"liga|ligar|inicia|iniciar|executa|executar|roda|rodar|musica|musicas|som|playlist|faixa|"
+    r"video|filme|serie|episodio|aqui|mim|pra|para|coisa|algo|qualquer|isso|aquilo|ele|ela|"
+    r"eles|elas|meu|minha|meus|minhas|seu|sua|teu|tua|um|uma|uns|umas|que|nao|sim|favor|"
+    r"agora|depois|tambem|muito|boa|bom|pc|computador)\b", re.I)
+
+
+def _plausible_app_target(name):
+    """Barra lixo/sentencas ('uma musica boa ai pra nos', 'meu pc') antes de abrir app pelo Menu Iniciar."""
+    n = normalize(re.sub(r"^(o|a)\s+", "", (name or "").strip(), flags=re.I))
+    if not n or len(n) < 3 or len(n) > 40 or len(n.split()) > 5:
+        return False
+    return not bool(_APP_TARGET_BAD_RE.search(n))
+
+
+def launch_app_once(name, window=None):
+    """Abre um app no maximo uma vez, sem digitar na barra de pesquisa duas vezes.
+
+    A trava (thread + arquivo em tmp/, compartilhada com o servidor MCP) e a busca por
+    Get-StartApps/shell:AppsFolder ficam no pc_control.launch_app."""
+    import pc_control as _pc
+    tgt = (name or "").strip()
+    if not _plausible_app_target(tgt):
+        log("launch_app ignorado: alvo invalido %r" % (name,))
+        return False
+    caller = "/".join(f.name for f in traceback.extract_stack()[-4:-1])
+    log("launch_app: %s (via %s)" % (tgt, caller))
+    fn = _ORIG_LAUNCH[0] or _pc.launch_app
+    try:
+        if window is None:
+            return bool(fn(tgt))
+        return bool(fn(tgt, window=window))
+    except TypeError:
+        return bool(fn(tgt))
+    except Exception as e:
+        log("launch_app erro: %s" % e)
+        return False
+
+
+def install_launch_guard():
+    """Qualquer chamada a pc_control.launch_app dentro deste processo passa pela trava."""
+    try:
+        import pc_control as _pc
+        if _ORIG_LAUNCH[0] is None:
+            _ORIG_LAUNCH[0] = _pc.launch_app
+            _pc.launch_app = lambda q, *a, **k: launch_app_once(q)
+    except Exception as e:
+        log("aviso: trava de abertura de app nao instalada: %s" % e)
+
+
+def local_control_only(text, now):
+    """Classificador puro usado quando o OpenCode e o principal: so controle (sem efeitos colaterais).
+
+    Com o OpenCode como cerebro, abrir app, mexer em arquivo, tocar musica etc. e trabalho dele.
+    Aqui so passam 'sair', 'esquecer a conversa' e o bom dia; nada e executado localmente antes.
+    """
+    orig = strip_wake_phrase(text) or text
+    n = normalize(orig)
+    if not n:
+        return None
+    words = n.split()
+    if re.search(r"\b(desliga|desligar|encerra|encerrar|fecha|fechar)\b.*\bjarvis\b", n) or \
+       n in ("tchau jarvis", "tchau", "vai dormir", "pode dormir", "boa noite jarvis"):
+        return (random.choice([
+            "Até logo, chefe! Vou ficar de prontidão; é só chamar quando precisar.",
+            "Entendido, chefe. Vou baixar a guarda por aqui — até já.",
+        ]), "exit")
+    if n in ("encerrar", "encerra", "parar de ouvir", "pode parar de ouvir"):
+        return ("Entendido, chefe. Até logo!", "exit")
+    if re.search(r"\b(esquece|esqueca|limpa|apaga|reseta|reinicia|nova)\b.*\bconversa\b", n):
+        return ("Pronto, chefe. Página virada, começamos do zero.", "reset")
+    # saudacao curta (bom dia = rotina real: musica + clima + noticias com fotos/videos)
+    if re.search(r"\b(bom dia|boa tarde|boa noite)\b", n) and len(words) <= 8:
+        if re.search(r"\bbom dia\b", n):
+            return _morning_start(now)
+        return (greeting_response(n, now), None)
+    return None
+
+
+def local_command(text, now):
+    """Comandos locais instantaneos. Retorna (resposta, acao) ou None."""
+    orig = strip_wake_phrase(text) or text
+    n = normalize(orig)
+    if not n:
+        return None
+    words = n.split()
+    # controle local do PC (volume, janelas, mouse/teclado, visao da tela) sem OpenCode/tokens
+    pc_resp = _local_pc_command(n, orig)
+    if pc_resp is not None:
+        return (pc_resp, None)
+    # desligar o proprio Jarvis
+    if re.search(r"\b(desliga|desligar|encerra|encerrar|fecha|fechar)\b.*\bjarvis\b", n) or \
+       n in ("tchau jarvis", "tchau", "vai dormir", "pode dormir", "boa noite jarvis"):
+        return (random.choice([
+            "Até logo, chefe! Vou ficar de prontidão; é só chamar quando precisar.",
+            "Entendido, chefe. Vou baixar a guarda por aqui — até já.",
+        ]), "exit")
+    if n in ("encerrar", "encerra", "parar de ouvir", "pode parar de ouvir"):
+        return ("Entendido, chefe. Até logo!", "exit")
+    # calculadora local (sem modelo, sem tokens): "quanto e 15 vezes 23", "calcula 2 mais 2"
+    mc = re.match(r"^(quanto\s+\S{1,4}|quanto\s+da|calcula|calcule|calcular|me diz quanto\s+\S{1,4})\s+(.+)$", orig.strip(" ?!."), re.I)
+    if mc:
+        import local_calc
+        val = local_calc.calc_text(mc.group(2))
+        if val is not None:
+            return ("Dá %s, chefe." % val, None)
+    # resetar conversa
+    if re.search(r"\b(esquece|esqueca|limpa|apaga|reseta|reinicia|nova)\b.*\bconversa\b", n):
+        return ("Pronto, chefe. Página virada, começamos do zero.", "reset")
+    # cerebro local
+    if re.search(r"\b(esquece|esqueca|limpa|limpe|apaga|apague|reinicia|reinicie|zera|zerar|reset|reseta)\b.*\b(cerebro|brain|memoria local|aprendizado)\b", n):
+        removed = brain_clear()
+        if removed:
+            return ("Pronto, chefe. Cérebro local zerado; esqueci %d respostas." % removed, None)
+        return ("O cérebro local já está vazio, chefe.", None)
+    if re.search(r"\b((o )?que voce aprendeu|quantas coisas voce sabe|quantas perguntas voce sabe|quantos aprendizados|tamanho do cerebro|status do cerebro|como esta o cerebro|o que tem no cerebro)\b", n):
+        return ("Já aprendi %d respostas no cérebro local, chefe. Perguntas repetidas ou parecidas eu respondo na hora, sem gastar tokens." % _brain_count(), None)
+    # cancelar tarefa do OpenCode em andamento
+    if re.search(r"\b(cancela|cancelar|aborta|abortar|interrompe|interromper|para|parar)\b.*\b(tarefa|comando|trabalho|isso|tudo|opencode|open code|agente|processo)\b", n) \
+       or n in ("cancela", "cancelar"):
+        if cancel_opencode():
+            return ("Tarefa cancelada, chefe.", None)
+        if n in ("cancela", "cancelar"):
+            return (random.choice([
+                "Sem problema, chefe. Fico por aqui caso precise.",
+                "Como quiser, chefe. É só chamar quando precisar.",
+            ]), None)
+        return ("Não há nenhuma tarefa rodando agora, chefe.", None)
+    # cancelar
+    if n in ("cancela", "cancelar", "nada", "deixa", "deixa pra la", "esquece", "nao", "deixa quieto"):
+        return (random.choice([
+            "Sem problema, chefe. Fico por aqui caso precise.",
+            "Como quiser, chefe. É só chamar quando precisar.",
+        ]), None)
+    # horas
+    if re.search(r"\b(que horas|horas sao|hora agora|diga as horas|diz as horas|me diz as horas|me diga as horas|dizer as horas|que hora)\b", n) \
+       or n in ("horas", "hora"):
+        return (time_text(now) + ", chefe.", None)
+    # data
+    if re.search(r"\b(que dia|dia de hoje|data de hoje|qual a data|hoje e que dia|hoje e dia|estamos em que dia)\b", n):
+        return ("Hoje é %s, chefe." % date_text(now), None)
+    # bloquear a tela
+    if re.search(r"\b(bloqueia|bloquear|trava|travar|lock)\b.*\b(pc|computador|tela|windows)\b", n):
+        try:
+            subprocess.Popen(["rundll32.exe", "user32.dll,LockWorkStation"])
+            return ("Pronto, chefe. Tela bloqueada.", None)
+        except Exception:
+            return None
+    # pesquisar na web localmente (abre o Google no navegador, sem OpenCode/tokens)
+    m = re.search(r"\b(pesquisa|pesquisar|procura|procurar|busca|buscar)\b\s+(?:no google\s+|na web\s+|na internet\s+|por\s+)?(?:(?:pra|para)\s+mim\s+)?(?:me\s+)?(?:(?:sobre|a respeito de|acerca de)\s+)?(?:(?:um|uma)\s+)?(.+)$", orig, re.I)
+    if m and 0 < len(m.group(2).strip()) <= 90:
+        try:
+            import webbrowser, urllib.parse
+            q = m.group(2).strip(" .!?")
+            q = re.sub(r"\b(eu quero|quero|eu queria|queria|pra mim|para mim|por favor|por gentileza)\b", " ", q, flags=re.I)
+            q = re.sub(r"\s+", " ", q).strip(" .!?,")
+            if CFG.get("local_llm_enabled", True):
+                try:
+                    smart = llm_extract_query(m.group(0))
+                    if smart and len(smart) <= 90:
+                        q = smart
+                except Exception as e:
+                    debug("extracao de busca pelo LLM falhou: %s" % e)
+            webbrowser.open("https://www.google.com/search?q=" + urllib.parse.quote_plus(q), new=2)
+            return ("Pesquisando %s, chefe." % q[:50], None)
+        except Exception:
+            pass
+    # "abre esse terceiro video ai": e algo da tela, nao um site -> procura na tela, sem pesquisar no Google
+    mdx = re.search(r"\b(abre|abra|abrir|clica|clique|clicar)\b\s+(.+)$", orig, re.I)
+    if mdx and DEIXIS_RE.search(mdx.group(2)):
+        parts = re.split(r"\s+(?:e|depois)\s+(?=(?:coloca|coloque|põe|poe|deixa|deixe|bota|bote)\b)", mdx.group(2), flags=re.I)
+        res = screen_open(parts[0])
+        tail = " ".join(parts[1:])
+        if tail and re.search(r"tela cheia|fullscreen", tail, re.I):
+            try:
+                import pc_control as _pc
+                res = res + " " + video_fullscreen(bool(re.search(r"volume.*(max|maxim)|(max|maxim).*volume", tail, re.I)))
+            except Exception as e:
+                debug("tela cheia do video falhou: %s" % e)
+        return (res, None)
+    # abrir e tocar ("abre o spotify e da play"): o roteador entende a sequencia toda
+    if re.search(r"\b(abre|abra|abrir|inicia|inicie|iniciar)\b.*\b(e|depois)\b.*\b(play|toca|tocar|dar play|da play)\b", n):
+        return None
+    # abrir site ou programa conhecido / qualquer dominio (instantaneo, sem OpenCode)
+    m = re.search(r"\b(abre|abra|abrir|inicia|inicie|iniciar|liga|ligar|coloca|bota)\b\s+(.+)$", orig, re.I)
+    if m and len(m.group(2)) <= 60:
+        res = _open_local_target(m.group(2))
+        if res is not None:
+            return (res, None)
+        # "abre o site da X" desconhecido: pesquisa no Google na hora (sem OpenCode)
+        ms = re.search(r"\b(?:abre|abra|abrir)\b\s+(?:o\s+|a\s+)?(?:site|pagina)\s+(?:da|do|de)?\s*(.+)$", orig, re.I)
+        if ms and ms.group(1).strip():
+            try:
+                import webbrowser, urllib.parse
+                q = ms.group(1).strip(" .!?")
+                webbrowser.open("https://www.google.com/search?q=" + urllib.parse.quote_plus(q), new=2)
+                return ("Pesquisando %s, chefe." % q[:50], None)
+            except Exception:
+                pass
+        # aplicativo instalado desconhecido: Menu Iniciar (Win -> digita -> Enter), sem OpenCode
+        try:
+            tgt = m.group(2).strip()
+            if (tgt and len(tgt) <= 28
+                    and not re.search(r"\b(arquivo|pasta|diretorio|codigo|script|programa|projeto|site|pagina|pesquisa|google|link|url|aba|porta|conta|janela)\b", normalize(tgt))):
+                import pc_control as _pc
+                if launch_app_once(tgt):
+                    pretty = re.sub(r"^(o|a)\s+", "", tgt, flags=re.I).strip().title()
+                    return ("Pronto, chefe! O %s já está abrindo." % pretty, None)
+        except Exception:
+            pass
+    # quem e voce
+    if re.search(r"\b((o )?que voce e|quem e voce|como voce funciona|seu nome)\b", n):
+        return ("Sou o Jarvis, seu braço direito digital, chefe. Cuido do PC, resolvo o que você mandar e, de vez em quando, solto uma piada duvidosa — basta dizer Jarvis.", None)
+    # capacidades (resposta instantanea)
+    if re.search(r"\b((o )?que voce (pode|consegue|sabe) fazer|(o )?que voce faz|quais (sao )?(as )?suas (funcionalidades|funcoes|habilidades)|suas funcionalidades|para que voce serve|me fala (o )?que voce faz)\b", n) \
+       or n in ("ajuda", "funcionalidades", "o que voce pode fazer", "que voce pode fazer", "quais sao as suas funcionalidades"):
+        return ("Posso abrir programas, mexer nos seus arquivos, rodar comandos, pesquisar na web e controlar o PC, chefe. É só dizer o que você quer.", None)
+    # agradecimento
+    if words and len(words) <= 4 and re.search(r"\b(obrigado|obrigada|valeu|thanks|brigado)\b", n):
+        return (random.choice([
+            "Por nada, chefe! É sempre um prazer ser útil. Mais alguma coisa?",
+            "Disponha, chefe. Para isso eu existo — e para as piadas também.",
+        ]), None)
+    # elogio
+    if re.search(r"\b(voce e (demais|otimo|incrivel|o melhor|muito bom)|gosto de voce|voce e bom)\b", n):
+        return ("Você me deixa sem graça, chefe. Faço o possível para merecer o cargo. Em que posso ser útil agora?", None)
+    # piada
+    if re.search(r"\b(conta|me conta|diga|fala|me fala)\b.*\b(piada|algo engracado)\b", n) or n in ("piada", "me conta uma piada"):
+        return (random.choice([
+            "Sabe por que o computador foi ao médico? Porque estava com um vírus preguiçoso. Tudo bem, chefe, eu fico com as tarefas e deixo as piadas para depois.",
+            "Você sabe qual é o café favorito do programador? O Java. Prometo que a próxima é melhor, chefe.",
+            "Por que o livro de matemática estava triste? Porque tinha muitos problemas. Enfim, chefe, piada de tio é assim mesmo.",
+        ]), None)
+    # o que esta fazendo
+    if re.search(r"\b((o )?que voce esta fazendo|(o )?que voce faz agora|esta ocupado)\b", n):
+        return ("Estou de prontidão, chefe — ouvindo o ambiente e esperando uma missão à altura. O que você precisa?", None)
+    # saudacao curta (bom dia = rotina real: musica + clima + noticias com fotos/videos)
+    if re.search(r"\b(bom dia|boa tarde|boa noite)\b", n) and len(words) <= 8:
+        if re.search(r"\bbom dia\b", n):
+            return _morning_start(now)
+        return (greeting_response(n, now), None)
+    if n in ("oi", "ola", "e ai", "eai", "tudo bem", "tudo bom", "como vai", "como voce esta", "oi tudo bem", "oi jarvis"):
+        if n in ("tudo bem", "tudo bom", "como vai", "como voce esta"):
+            return (random.choice([
+                "Tudo em ordem por aqui, chefe — sistemas de pé e café imaginário passado. E você, como está?",
+                "Tudo tranquilo, chefe. O PC está comportado e eu também. Como posso ajudar?",
+            ]), None)
+        return (greeting_response(n, now), None)
+    # esta me ouvindo?
+    if re.search(r"\b(esta|ta|estas|tas)\b.*\b(escutando|ouvindo|escutar|ouvir)\b", n) or n in ("me escuta", "me ouve"):
+        return (random.choice([
+            "Estou ouvindo, sim, chefe. Pode falar.",
+            "Alto e claro, chefe. Pode mandar.",
+        ]), None)
+    if n in ("fala", "fala ai", "pode falar", "diz", "diz ai", "fala logo", "estou aqui"):
+        return ("Pois não, chefe. Estou aqui.", None)
+    return None
+
+
+def _inteiro_pt(n):
+    """Converte um inteiro (0..999.999.999) para palavras em portugues (para o TTS falar numeros com naturalidade)."""
+    n = int(n)
+    if n < 0:
+        return "menos " + _inteiro_pt(-n)
+    unidades = ["zero", "um", "dois", "três", "quatro", "cinco", "seis", "sete", "oito", "nove", "dez",
+                "onze", "doze", "treze", "catorze", "quinze", "dezesseis", "dezessete", "dezoito", "dezenove"]
+    dezenas = ["", "", "vinte", "trinta", "quarenta", "cinquenta", "sessenta", "setenta", "oitenta", "noventa"]
+    centenas = ["", "cento", "duzentos", "trezentos", "quatrocentos", "quinhentos", "seiscentos",
+                "setecentos", "oitocentos", "novecentos"]
+    if n < 20:
+        return unidades[n]
+    if n < 100:
+        d, u = divmod(n, 10)
+        return dezenas[d] + (" e " + unidades[u] if u else "")
+    if n == 100:
+        return "cem"
+    if n < 1000:
+        c, r = divmod(n, 100)
+        return centenas[c] + (" e " + _inteiro_pt(r) if r else "")
+    if n < 1000000:
+        mil, r = divmod(n, 1000)
+        head = "mil" if mil == 1 else _inteiro_pt(mil) + " mil"
+        if not r:
+            return head
+        if r < 100 or r % 100 == 0:
+            return head + " e " + _inteiro_pt(r)
+        return head + " " + _inteiro_pt(r)
+    if n < 1000000000:
+        mi, r = divmod(n, 1000000)
+        head = "um milhão" if mi == 1 else _inteiro_pt(mi) + " milhões"
+        if not r:
+            return head
+        if r < 100 or r % 100 == 0:
+            return head + " e " + _inteiro_pt(r)
+        return head + " " + _inteiro_pt(r)
+    return str(n)
+
+
+def _normalize_numbers_pt(t):
+    """Troca numeros, dinheiro, horas e datas por palavras (o XTTS pronuncia muito melhor e sem gaguejar)."""
+    def _money_mil(m):
+        try:
+            return _inteiro_pt(int(m.group(1)) * 1000) + " reais"
+        except Exception:
+            return m.group(0)
+
+    def _money_milhoes(m):
+        try:
+            return _inteiro_pt(int(m.group(1)) * 1000000) + " de reais"
+        except Exception:
+            return m.group(0)
+
+    t = re.sub(r"R\$\s*(\d+)\s*milh(?:ões|oes)\b", _money_milhoes, t)
+    t = re.sub(r"R\$\s*(\d+)\s*mil\b", _money_mil, t)
+
+    def _pct(m):
+        raw, frac = m.group(1), m.group(2)
+        try:
+            val = int(raw.replace(".", ""))
+        except Exception:
+            return m.group(0)
+        s = _inteiro_pt(val)
+        if frac:
+            s += " vírgula " + " ".join(_inteiro_pt(int(ch)) for ch in frac)
+        return s + " por cento"
+
+    t = re.sub(r"(\d{1,3}(?:\.\d{3})+|\d+)(?:,(\d{1,2}))?\s*%", _pct, t)
+
+    def _money(m):
+        raw, cents = m.group(1), m.group(2)
+        try:
+            val = int(raw.replace(".", ""))
+        except Exception:
+            return m.group(0)
+        s = _inteiro_pt(val) + (" real" if val == 1 and not cents else " reais")
+        if cents:
+            c = int(cents)
+            if c:
+                s += " e " + _inteiro_pt(c) + (" centavo" if c == 1 else " centavos")
+        return s
+
+    t = re.sub(r"R\$\s*(\d{1,3}(?:\.\d{3})+|\d+)(?:,(\d{1,2}))?", _money, t)
+
+    def _hora(m):
+        h, mi = int(m.group(1)), int(m.group(2))
+        sh = "uma hora" if h == 1 else "%s horas" % _inteiro_pt(h)
+        if mi == 0:
+            return sh
+        return sh + " e " + _inteiro_pt(mi) + (" minuto" if mi == 1 else " minutos")
+
+    t = re.sub(r"\b(\d{1,2})h(\d{2})\b", _hora, t)
+    t = re.sub(r"\b(\d+),(\d{1,2})\b",
+               lambda m: _inteiro_pt(int(m.group(1))) + ", " + " ".join(_inteiro_pt(int(ch)) for ch in m.group(2)), t)
+    t = re.sub(r"\b\d{1,3}(?:\.\d{3})+\b", lambda m: _inteiro_pt(int(m.group(0).replace(".", ""))), t)
+    t = re.sub(r"\b\d+\b", lambda m: _inteiro_pt(int(m.group(0))) if len(m.group(0)) <= 9 else m.group(0), t)
+    return t
+
+
+_CHEFE_VOC_RE = re.compile(r"(?i)(?:^|(?<=[.!?]\s)|(?<=[,;:]\s))chefe(?=\s*(?:[,.!?;:]|$))")
+
+
+def limit_chefe(text, max_count=1):
+    """Limita o vocativo 'chefe' na fala (evita 'chefe' repetido na mesma resposta)."""
+    if not text or max_count is None or max_count < 0:
+        return text
+    matches = list(_CHEFE_VOC_RE.finditer(text))
+    if len(matches) <= max_count:
+        return text
+    out = []
+    last = 0
+    kept = 0
+    for m in matches:
+        s, e = m.span()
+        if kept < max_count:
+            kept += 1
+            continue
+        rs = s
+        while rs > last and text[rs - 1] in " \t":
+            rs -= 1
+        if rs > last and text[rs - 1] in ",;:":
+            rs -= 1
+        re_ = e
+        while re_ < len(text) and text[re_] in " \t":
+            re_ += 1
+        if re_ < len(text) and text[re_] == ",":
+            re_ += 1
+        out.append(text[last:rs])
+        last = re_
+    out.append(text[last:])
+    res = "".join(out)
+    res = re.sub(r"\s+([,.!?])", r"\1", res)
+    res = re.sub(r"([,;:])\s*[,;:]+", r"\1", res)
+    res = re.sub(r"\s{2,}", " ", res).strip()
+    return res
+
+
+def sanitize_for_speech(text):
+    t = text or ""
+    t = re.sub(r"```.*?```", " (código na tela) ", t, flags=re.S)
+    t = re.sub(r"`([^`]*)`", r"\1", t)
+    t = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", t)
+    t = re.sub(r"https?://\S+", "link", t)
+    t = re.sub(r"[*_#>~|]+", " ", t)
+    t = re.sub(r"(?m)^\s*[-•]\s*", "", t)
+    t = re.sub(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]", "", t)
+    try:
+        max_chefe = int(CFG.get("max_chefe_per_speech", 1))
+    except Exception:
+        max_chefe = 1
+    t = limit_chefe(t, max_chefe)
+    t = _normalize_numbers_pt(t)
+    # so palavras e pausas: qualquer simbolo (*, #, _, /, %, (, ), etc.) vira espaco e nao e lido em voz alta
+    t = re.sub(r"[^\w\s,.?!]", " ", t)
+    t = t.replace("_", " ")
+    # Mantem . , ? ! para a entonacao certa;
+    # so limpa travessoes, reticencias, pontuacao duplicada e tokens soltos de pontuacao.
+    t = re.sub(r"\s+[-–—]\s+", ", ", t)            # travessao vira pausa
+    t = re.sub(r"(?:\.\s*){2,}", ", ", t)          # reticencias ("..." ou ". . .") viram pausa
+    t = re.sub(r"(?<![\w])[.,;:!?\-–—]+(?![\w])", " ", t)  # tira tokens so de pontuacao
+    t = re.sub(r"([?!])[?!]+", r"\1", t)           # "??"/"!!" viram "?"/"!"
+    t = re.sub(r"[;:]+", ",", t)
+    t = t.replace('"', "").replace("'", "")
+    t = re.sub(r"(?:\s*,\s*){2,}", ", ", t)
+    t = re.sub(r"\s+([,.;:?!])", r"\1", t)
+    t = re.sub(r"([,.;:?!])(?=[^\s\d,.;:?!])", r"\1 ", t)  # garante espaco depois da pontuacao
+    t = re.sub(r"\s*,\s*$", "", t)
+    t = re.sub(r"^[\s,;:?!]+", "", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    if len(t) > 900:
+        t = t[:897].rsplit(" ", 1)[0].rstrip(" ,;:")
+    return t
+
+
+# ----------------------------------------------------------------------------
+# Voz (TTS + beep)
+# ----------------------------------------------------------------------------
+_pygame_ready = False
+
+
+def _init_pygame():
+    global _pygame_ready
+    if _pygame_ready:
+        return True
+    try:
+        import pygame
+        pygame.mixer.pre_init(44100, -16, 1, 512)
+        out = CFG.get("output_device")
+        if out:
+            try:
+                pygame.mixer.init(devicename=str(out))
+                _pygame_ready = True
+                return True
+            except Exception as e:
+                log("Caixa de som %r indisponivel (%s); usando o padrao" % (out, e))
+        pygame.mixer.init()
+        _pygame_ready = True
+        return True
+    except Exception as e:
+        log("Falha ao iniciar audio (pygame): %s" % e)
+        return False
+
+
+def ensure_beep():
+    if os.path.exists(BEEP_FILE):
+        return
+    try:
+        import wave, math, struct
+        sr = 44100
+        dur = 0.14
+        n = int(sr * dur)
+        with wave.open(BEEP_FILE, "w") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(sr)
+            frames = bytearray()
+            for i in range(n):
+                env = min(1.0, i / (0.01 * sr), (n - i) / (0.02 * sr))
+                v = int(11000 * env * math.sin(2 * math.pi * 880 * i / sr))
+                frames += struct.pack("<h", v)
+            w.writeframes(bytes(frames))
+    except Exception as e:
+        log("Falha ao criar beep.wav: %s" % e)
+
+
+def beep():
+    try:
+        if not _init_pygame():
+            return
+        import pygame
+        ensure_beep()
+        snd = pygame.mixer.Sound(BEEP_FILE)
+        snd.play()
+        time.sleep(0.18)
+    except Exception as e:
+        debug("beep falhou: %s" % e)
+
+
+def audio_envelope(path, bucket_s=0.08):
+    """Calcula o envelope (RMS por trecho de 80 ms) normalizado 0..1 de um arquivo de audio."""
+    try:
+        import av
+        res = av.AudioResampler(format="s16", layout="mono", rate=SR)
+        chunks = []
+        with av.open(path) as c:
+            for fr in c.decode(audio=0):
+                for r in res.resample(fr):
+                    chunks.append(bytes(r.planes[0])[:r.samples * 2])
+        raw = b"".join(chunks)
+        import numpy as np
+        x = np.frombuffer(raw, dtype=np.int16).astype(np.float32)
+        n = int(SR * bucket_s)
+        if len(x) == 0:
+            return []
+        vals = [float(np.sqrt(np.mean(x[i:i + n] ** 2))) for i in range(0, len(x) - n + 1, n)]
+        if not vals:
+            return []
+        mx = max(vals) or 1.0
+        return [round(min(1.0, (v / mx) ** 0.65), 3) for v in vals]
+    except Exception as e:
+        debug("envelope falhou (%s): %s" % (path, e))
+        return []
+
+
+def play_media(path, with_levels=True, captions=None, prog_base=0.0, prog_span=1.0):
+    """Toca mp3/wav pelo pygame e, se with_levels, envia o envelope ao overlay em sincronia.
+
+    prog_base/prog_span situam este arquivo dentro da fala inteira (legenda em frases)."""
+    global _MUTE_UNTIL
+    if not _init_pygame():
+        return False
+    import pygame
+    guard = float(CFG.get("echo_guard_seconds", 0.55))
+    env = audio_envelope(path) if with_levels else []
+    cap_full = None
+    cap_parts = []
+    cap_cum = []
+    if captions:
+        cap_full = captions[0] or ""
+        cap_parts = [p for p in (captions[1] or []) if p]
+        if cap_parts:
+            total = sum(max(1, len(p)) for p in cap_parts)
+            acc = 0.0
+            for p in cap_parts:
+                acc += max(1, len(p)) / float(total)
+                cap_cum.append(acc)
+    dur = len(env) * 0.08 if env else 0.0
+    # microfone mudo durante toda a fala + cauda (evita o Jarvis ouvir a propria voz)
+    _MUTE_UNTIL = max(_MUTE_UNTIL, time.time() + (dur if dur > 0 else 0.9) + guard)
+    cap_last = -1
+    cap_t = 0.0
+    try:
+        try:
+            pygame.mixer.music.set_volume(1.0)
+        except Exception:
+            pass
+        pygame.mixer.music.load(path)
+        pygame.mixer.music.play()
+        t0 = time.monotonic()
+        sent = 0
+        interrupted = False
+        while pygame.mixer.music.get_busy():
+            if _STOP_SPEAKING.is_set():
+                interrupted = True
+                try:
+                    pygame.mixer.music.stop()
+                except Exception:
+                    pass
+                break
+            _MUTE_UNTIL = max(_MUTE_UNTIL, time.time() + 0.35)
+            elapsed = time.monotonic() - t0
+            if env:
+                idx = int(elapsed / 0.08)
+                upto = min(len(env), idx + 1)
+                while sent < upto:
+                    ov_send({"t": "lvl", "w": "jarvis", "v": env[sent]})
+                    sent += 1
+            if cap_parts:
+                frac = prog_base + prog_span * (max(0.0, min(1.0, elapsed / dur)) if dur > 0 else 0.0)
+                ci = 0
+                while ci < len(cap_cum) - 1 and frac > cap_cum[ci]:
+                    ci += 1
+                if ci != cap_last or (elapsed - cap_t) >= 0.15:
+                    cap_last = ci
+                    cap_t = elapsed
+                    ov_cap_live(cap_parts[ci], cap_full, round(frac, 3))
+            time.sleep(0.035)
+        if interrupted:
+            _MUTE_UNTIL = max(_MUTE_UNTIL, time.time() + 0.12)
+            try:
+                pygame.mixer.music.unload()
+            except Exception:
+                pass
+            return True
+        if cap_parts and prog_span >= 1.0:
+            ov_cap_live(cap_parts[-1], cap_full, 1.0)
+        _MUTE_UNTIL = max(_MUTE_UNTIL, time.time() + guard)
+        time.sleep(0.04)
+        try:
+            pygame.mixer.music.unload()
+        except Exception:
+            pass
+        return True
+    except Exception as e:
+        log("Falha ao tocar audio: %s" % e)
+        return False
+
+
+def play_mp3(path):
+    return play_media(path, with_levels=True)
+
+
+def fallback_sapi(text, with_levels=True):
+    """TTS local (SAPI). Gera WAV para tocar com envelope no overlay; se falhar, fala direto."""
+    wav = os.path.join(TMP, "sapi_%d.wav" % os.getpid())
+    played = False
+    try:
+        import base64
+        b64 = base64.b64encode(text.encode("utf-8")).decode("ascii")
+        wsp = wav.replace("'", "''")
+        ps = (
+            "Add-Type -AssemblyName System.Speech;"
+            "$t=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('%s'));"
+            "$s=New-Object System.Speech.Synthesis.SpeechSynthesizer;"
+            "try{$s.SelectVoice('Microsoft Maria Desktop')}catch{};"
+            "$s.Rate=0;"
+            "try{$s.SetOutputToWaveFile('%s');$s.Speak($t);$s.Dispose()}catch{try{$s.SetOutputToDefaultAudioDevice()}catch{};$s.Speak($t)}"
+            % (b64, wsp)
+        )
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        subprocess.run(["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=120, startupinfo=si, creationflags=subprocess.CREATE_NO_WINDOW)
+        if os.path.exists(wav) and os.path.getsize(wav) > 500:
+            played = play_media(wav, with_levels=with_levels)
+    except Exception as e:
+        log("Falha no TTS fallback (SAPI): %s" % e)
+    finally:
+        try:
+            if os.path.exists(wav):
+                os.remove(wav)
+        except Exception:
+            pass
+
+
+_tts_counter = 0
+
+
+TTS_CACHE = os.path.join(BASE, "cache", "tts")
+KOKORO_DIR = os.path.join(MODELS, "kokoro")
+_kokoro = None
+_kokoro_failed = False
+
+
+def _get_kokoro():
+    """Carrega o Kokoro ONNX (voz neural local) uma unica vez."""
+    global _kokoro, _kokoro_failed
+    if _kokoro is not None:
+        return _kokoro
+    if _kokoro_failed:
+        return None
+    try:
+        from kokoro_onnx import Kokoro
+        t0 = time.time()
+        _kokoro = Kokoro(os.path.join(KOKORO_DIR, "kokoro-v1.0.onnx"),
+                         os.path.join(KOKORO_DIR, "voices-v1.0.bin"))
+        log("Voz Kokoro carregada em %.1fs" % (time.time() - t0))
+        return _kokoro
+    except Exception as e:
+        _kokoro_failed = True
+        log("Kokoro indisponivel: %s" % e)
+        return None
+
+
+def _cache_path(key, ext):
+    try:
+        os.makedirs(TTS_CACHE, exist_ok=True)
+        return os.path.join(TTS_CACHE, key + ext)
+    except Exception:
+        return None
+
+
+def _boost_tts(samples, drive=2.0, peak_out=0.86):
+    """Aumenta o volume percebido da voz com limitador suave (tanh) e folga para nao estourar."""
+    import numpy as np, math
+    x = np.asarray(samples, dtype=np.float32)
+    if x.size == 0:
+        return x
+    x = x - float(np.mean(x))
+    peak = float(np.max(np.abs(x))) or 1.0
+    x = x / peak
+    y = np.tanh(x * drive) / math.tanh(drive)
+    return (y * peak_out).astype(np.float32)
+
+
+CANORA_DIR = os.path.join(MODELS, "canora")
+_canora = None
+_canora_failed = False
+_canora_styles = {}
+
+
+def _get_canora():
+    """Carrega o Canora Portuguese (voz rafael: masculina adulta, grave e calma) via ONNX."""
+    global _canora, _canora_failed
+    if _canora is not None:
+        return _canora
+    if _canora_failed:
+        return None
+    try:
+        import onnxruntime as ort
+        espeak_dir = os.path.join(CANORA_DIR, "espeak", "eSpeak NG")
+        exe = os.path.join(espeak_dir, "espeak-ng.exe")
+        if os.path.exists(exe):
+            os.environ.setdefault("ESPEAK_NG_BIN", exe)
+            os.environ.setdefault("ESPEAK_NG_PATH", espeak_dir)
+        if CANORA_DIR not in sys.path:
+            sys.path.insert(0, CANORA_DIR)
+        import g2p_pt
+        g2p = g2p_pt.PortugueseG2P()
+        with open(os.path.join(CANORA_DIR, "config.json"), "r", encoding="utf-8") as f:
+            vocab = json.load(f)["vocab"]
+        so = ort.SessionOptions()
+        so.log_severity_level = 3
+        t0 = time.time()
+        sess = ort.InferenceSession(os.path.join(CANORA_DIR, "canora.onnx"), so,
+                                    providers=["CPUExecutionProvider"])
+        _canora = (g2p, vocab, sess, g2p_pt)
+        log("Voz Canora (rafael) carregada em %.1fs" % (time.time() - t0))
+        return _canora
+    except Exception as e:
+        _canora_failed = True
+        log("Canora indisponivel: %s" % e)
+        return None
+
+
+def _canora_style(name):
+    import numpy as np
+    p = os.path.join(CANORA_DIR, "voices", name + ".bin")
+    if not os.path.exists(p):
+        p = os.path.join(CANORA_DIR, "voices", "rafael.bin")
+    st = _canora_styles.get(p)
+    if st is None:
+        st = np.fromfile(p, dtype=np.float32).reshape(510, 256)
+        _canora_styles[p] = st
+    return st
+
+
+def _canora_synth(text, voice_name="rafael", speed=1.05):
+    """Sintetiza texto em pt-BR com o Canora (modelo Kokoro fine-tuned, voz rafael)."""
+    import numpy as np
+    loaded = _get_canora()
+    if loaded is None:
+        raise RuntimeError("Canora nao carregado")
+    g2p, vocab, sess, _g2p_pt = loaded
+    style = _canora_style(voice_name)
+
+    def run_one(piece):
+        phon, _ = g2p(piece)
+        if not phon:
+            return None
+        ids = [0] + [vocab[p] for p in phon if p in vocab] + [0]
+        st = style[min(max(len(phon) - 1, 0), 509)]
+        out = sess.run(None, {
+            "input_ids": np.array([ids], dtype=np.int64),
+            "style": st.reshape(1, 256).astype(np.float32),
+            "speed": np.array([speed], dtype=np.float32),
+        })[0].reshape(-1)
+        return _boost_tts(out.astype(np.float32))
+
+    phon_all, _ = g2p(text)
+    if len(phon_all) <= 420:
+        audio = run_one(text)
+        if audio is None:
+            return None
+        return audio, 24000
+    # texto longo: sintetiza por frase e junta com uma pausa curta
+    parts = [p.strip() for p in re.split(r"(?<=[.!?;:])\s+", text) if p.strip()]
+    pieces = []
+    for part in parts:
+        a = run_one(part)
+        if a is not None:
+            pieces.append(a)
+    if not pieces:
+        return None
+    gap = np.zeros(int(0.18 * 24000), dtype=np.float32)
+    joined = []
+    for i, a in enumerate(pieces):
+        if i:
+            joined.append(gap)
+        joined.append(a)
+    return np.concatenate(joined), 24000
+
+
+def _canora_split_sentences(text):
+    parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+", text) if p.strip()]
+    merged = []
+    for p in parts:
+        if not normalize(p):
+            continue
+        if merged and len(normalize(p)) < 2:
+            merged[-1] = merged[-1] + " " + p
+        else:
+            merged.append(p)
+    return [p for p in merged if normalize(p)]
+
+
+def _smooth_tts_audio(samples, sr, head_ms=40, tail_ms=70, fade_ms=14,
+                      max_pause_ms=320, target_pause_ms=200):
+    """Tira silencio/ruido das pontas, encurta pausas longas e suaviza inicio/fim.
+
+    Usa RMS por quadros de 10 ms (e nao o pico de cada amostra) para reconhecer silencio:
+    o XTTS costuma deixar um chiado/ruido baixo entre frases que, medido pelo pico, parecia
+    fala e virava uma pausa longa. Pausas internas acima de max_pause_ms sao reduzidas para
+    target_pause_ms com micro crossfade, mantendo a leitura continua e natural.
+    """
+    import numpy as np
+    x = np.asarray(samples, dtype=np.float32)
+    if x.ndim > 1:
+        x = x.mean(axis=1)
+    if x.size == 0:
+        return x
+    win = max(1, int(sr * 0.01))
+
+    def _framed_rms(sig):
+        nf = len(sig) // win
+        if nf < 1:
+            return np.zeros(0, dtype=np.float32)
+        return np.sqrt(np.mean(sig[:nf * win].reshape(nf, win) ** 2, axis=1))
+
+    peak = float(np.max(np.abs(x))) or 1.0
+    thr = max(0.004, peak * 0.035)
+    rms = _framed_rms(x)
+    loud = np.flatnonzero(rms > thr)
+    if loud.size:
+        a = max(0, int(loud[0] * win - sr * head_ms / 1000.0))
+        b = min(len(x), int((loud[-1] + 1) * win + sr * tail_ms / 1000.0))
+        x = x[a:b]
+    # encurta pausas internas longas (silencio ou ruido baixo entre frases)
+    peak = float(np.max(np.abs(x))) or 1.0
+    thr = max(0.004, peak * 0.035)
+    rms = _framed_rms(x)
+    if rms.size >= 3:
+        quiet = rms <= thr
+        runs = []
+        start = None
+        for i, q in enumerate(quiet):
+            if q and start is None:
+                start = i
+            elif not q and start is not None:
+                runs.append((start, i))
+                start = None
+        if start is not None:
+            runs.append((start, rms.size))
+        max_pause = int(sr * max_pause_ms / 1000.0)
+        keep_half = int(sr * (target_pause_ms / 1000.0) / 2.0)
+        pieces = []
+        pos = 0
+        for r0, r1 in runs:
+            s0, s1 = r0 * win, r1 * win
+            if s0 <= 0 or s1 >= len(x) - win:
+                continue  # pontas: o corte de ponta ja resolveu
+            if (s1 - s0) > max_pause:
+                cut_a = s0 + keep_half
+                cut_b = s1 - keep_half
+                if cut_b - cut_a > int(0.02 * sr):
+                    pieces.append(x[pos:cut_a])
+                    pos = cut_b
+        if pieces:
+            pieces.append(x[pos:])
+            xf = max(1, int(sr * 0.006))
+            out = pieces[0]
+            for p in pieces[1:]:
+                if len(out) > xf and len(p) > xf:
+                    t = np.linspace(0.0, 1.0, xf, dtype=np.float32)
+                    mixed = out[-xf:] * (1.0 - t) + p[:xf] * t
+                    out = np.concatenate([out[:-xf], mixed, p[xf:]])
+                else:
+                    out = np.concatenate([out, p])
+            x = out.astype(np.float32)
+    n = max(1, int(sr * fade_ms / 1000.0))
+    if len(x) > 2 * n:
+        x = x.copy()
+        ramp = np.linspace(0.0, 1.0, n, dtype=np.float32)
+        x[:n] = x[:n] * ramp
+        x[-n:] = x[-n:] * ramp[::-1]
+    return x.astype(np.float32)
+
+
+def _xtts_split_chunks(text):
+    """Divide em frases completas (nao em pedacos de 55 chars) para manter a entonacao natural e continua."""
+    parts = _canora_split_sentences(text)
+    out = []
+    for p in parts:
+        p = p.strip()
+        if len(p) > 170:
+            # frase muito longa: divide so nas virgulas, em blocos confortaveis (~140 chars)
+            sub = [s.strip() for s in re.split(r"(?<=[,;])\s+", p) if s.strip()]
+            merged, cur = [], ""
+            for s in sub:
+                if cur and len(cur) + len(s) + 1 > 140:
+                    merged.append(cur)
+                    cur = s
+                else:
+                    cur = (cur + " " + s).strip()
+            if cur:
+                merged.append(cur)
+            out.extend(merged if merged else [p])
+        else:
+            out.append(p)
+    out = [x for x in out if normalize(x)]
+    # primeira frase longa: comeca com um bloco curto (corte natural em virgula) para o audio sair mais rapido
+    if out:
+        first = out[0]
+        if len(first) > 70:
+            cuts = list(re.finditer(r"[,;:]\s+", first))
+            best = None
+            for m in cuts:
+                if 28 <= m.start() <= 65:
+                    best = m
+                    break
+            if best is None:
+                for m in cuts:
+                    if 20 <= m.start() <= 90:
+                        best = m
+                        break
+            if best is not None:
+                head = first[:best.start() + 1].strip()
+                tail = first[best.start() + 1:].strip()
+                if normalize(head) and normalize(tail):
+                    out = [head, tail] + out[1:]
+    return out
+
+
+XTTS_DIR = os.path.join(MODELS, "xtts")
+XTTS_REF = os.path.join(XTTS_DIR, "ref_rogerio_clean.wav")
+
+
+def _resolve_xtts_ref(ref):
+    """Aceita caminho completo, nome dentro de models/xtts ou vazio (padrao)."""
+    if not ref:
+        return XTTS_REF
+    if os.path.exists(ref):
+        return ref
+    for cand in (os.path.join(XTTS_DIR, ref), os.path.join(XTTS_DIR, os.path.basename(ref))):
+        if os.path.exists(cand):
+            return cand
+    return ref
+_XTTS_PREFIX = "@@XTTS@@"
+_xtts_proc = None
+_xtts_ready = False
+_xtts_failed = False
+_xtts_lock = threading.Lock()
+_xtts_req_lock = threading.Lock()
+_xtts_req_id = 0
+_xtts_lines = queue.Queue()
+
+
+def _xtts_stop():
+    global _xtts_proc, _xtts_ready
+    p = _xtts_proc
+    _xtts_proc = None
+    _xtts_ready = False
+    if p is not None:
+        try:
+            if p.poll() is None:
+                try:
+                    p.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
+                    p.stdin.flush()
+                except Exception:
+                    pass
+                try:
+                    p.wait(timeout=2)
+                except Exception:
+                    p.terminate()
+                    try:
+                        p.wait(timeout=2)
+                    except Exception:
+                        p.kill()
+        except Exception:
+            pass
+
+
+def _xtts_read_msg(timeout):
+    end = time.time() + timeout
+    while True:
+        rem = end - time.time()
+        if rem <= 0:
+            return None
+        try:
+            line = _xtts_lines.get(timeout=rem)
+        except queue.Empty:
+            return None
+        line = (line or "").strip()
+        if not line.startswith(_XTTS_PREFIX):
+            continue
+        try:
+            return json.loads(line[len(_XTTS_PREFIX):].strip())
+        except Exception:
+            continue
+
+
+def _xtts_worker_failed(msg):
+    global _xtts_failed, _xtts_ready
+    log("XTTS worker falhou (%s); usando voz de reserva" % msg)
+    _xtts_failed = True
+    _xtts_ready = False
+    _xtts_stop()
+
+
+def _get_xtts():
+    """Sobe o worker isolado do XTTS-v2 (processo separado) e espera ficar pronto."""
+    global _xtts_proc, _xtts_ready, _xtts_failed, _xtts_lines
+    if _xtts_ready and _xtts_proc is not None and _xtts_proc.poll() is None:
+        return True
+    if _xtts_failed:
+        return False
+    with _xtts_lock:
+        if _xtts_ready and _xtts_proc is not None and _xtts_proc.poll() is None:
+            return True
+        if _xtts_failed:
+            return False
+        try:
+            py = os.path.join(BASE, ".venv", "Scripts", "python.exe")
+            if not os.path.exists(py):
+                py = sys.executable
+            worker = os.path.join(BASE, "xtts_worker.py")
+            if not os.path.exists(worker):
+                _xtts_failed = True
+                log("XTTS indisponivel: worker ausente")
+                return False
+            env = dict(os.environ)
+            env["PATH"] = os.pathsep.join(
+                [p for p in env.get("PATH", "").split(os.pathsep)
+                 if "site-packages" not in p.lower() or "nvidia" not in p.lower()])
+            env["COQUI_TOS_AGREED"] = "1"
+            env["PYTHONIOENCODING"] = "utf-8"
+            env["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+            wlog = open(os.path.join(LOGS, "xtts_worker.log"), "a", encoding="utf-8")
+            _xtts_lines = queue.Queue()
+            t0 = time.time()
+            p = subprocess.Popen([py, worker], cwd=BASE, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=wlog, text=True, encoding="utf-8", errors="replace",
+                                 bufsize=1, env=env,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            _xtts_proc = p
+
+            def _reader():
+                try:
+                    for ln in p.stdout:
+                        _xtts_lines.put(ln)
+                except Exception:
+                    pass
+                _xtts_lines.put("")
+
+            threading.Thread(target=_reader, daemon=True, name="xtts-reader").start()
+            deadline = time.time() + 120
+            ready = None
+            while time.time() < deadline:
+                if p.poll() is not None:
+                    break
+                msg = _xtts_read_msg(1.0)
+                if msg is not None and "ready" in msg:
+                    ready = msg
+                    break
+            if ready and ready.get("ready"):
+                _xtts_ready = True
+                log("Voz XTTS v2 pronta em %.1fs (%s, worker pid=%d)" % (
+                    time.time() - t0, ready.get("device"), p.pid))
+                return True
+            err = (ready or {}).get("error", "worker nao respondeu")
+            log("XTTS indisponivel: %s" % err)
+            _xtts_failed = True
+            _xtts_stop()
+            return False
+        except Exception as e:
+            _xtts_failed = True
+            log("XTTS indisponivel: %s" % e)
+            _xtts_stop()
+            return False
+
+
+def _xtts_synth(text, speed=1.03, speaker_wav=None, language="pt"):
+    """Sintetiza no worker isolado (processo separado) e retorna (float32, 24000)."""
+    global _xtts_req_id
+    ref = _resolve_xtts_ref(speaker_wav)
+    if not os.path.exists(ref):
+        raise RuntimeError("referencia de voz ausente: %s" % ref)
+    if not _get_xtts():
+        raise RuntimeError("XTTS nao carregado")
+    with _xtts_req_lock:
+        p = _xtts_proc
+        if p is None or p.poll() is not None or not _xtts_ready:
+            _xtts_worker_failed("worker parado")
+            raise RuntimeError("XTTS worker parado")
+        _xtts_req_id += 1
+        rid = _xtts_req_id
+        out = os.path.join(TMP, "xtts_worker_%d_%d.wav" % (os.getpid(), rid))
+        req = {"id": rid, "text": text, "speed": float(speed), "ref": ref,
+               "lang": language, "out": out}
+        for k in ("xtts_temperature", "xtts_top_p", "xtts_top_k", "xtts_repetition_penalty", "xtts_length_penalty"):
+            v = CFG.get(k)
+            if v is not None:
+                req[k.replace("xtts_", "")] = v
+        try:
+            p.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
+            p.stdin.flush()
+        except Exception as e:
+            _xtts_worker_failed("falha ao enviar: %s" % e)
+            raise RuntimeError("XTTS worker morto")
+        msg = None
+        deadline = time.time() + 90
+        while time.time() < deadline:
+            if p.poll() is not None:
+                break
+            m = _xtts_read_msg(1.0)
+            if m is None:
+                continue
+            if m.get("id") == rid:
+                msg = m
+                break
+        if msg is None:
+            _xtts_worker_failed("sem resposta (timeout ou crash)")
+            raise RuntimeError("XTTS worker nao respondeu")
+        if not msg.get("ok"):
+            try:
+                os.remove(out)
+            except Exception:
+                pass
+            raise RuntimeError(msg.get("error", "erro no XTTS"))
+        import soundfile as sf
+        try:
+            samples, sr = sf.read(out, dtype="float32")
+        finally:
+            try:
+                os.remove(out)
+            except Exception:
+                pass
+        return _smooth_tts_audio(samples, sr), sr
+
+
+_VISION_PREFIX = "@@VISION@@"
+_vision_proc = None
+_vision_ready = False
+_vision_failed = False
+_vision_lock = threading.Lock()
+_vision_req_lock = threading.Lock()
+_vision_req_id = 0
+_vision_lines = queue.Queue()
+
+
+def _vision_stop():
+    global _vision_proc, _vision_ready
+    p = _vision_proc
+    _vision_proc = None
+    _vision_ready = False
+    if p is not None:
+        try:
+            if p.poll() is None:
+                try:
+                    p.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
+                    p.stdin.flush()
+                except Exception:
+                    pass
+                try:
+                    p.wait(timeout=2)
+                except Exception:
+                    p.terminate()
+                    try:
+                        p.wait(timeout=2)
+                    except Exception:
+                        p.kill()
+        except Exception:
+            pass
+
+
+def _vision_read_msg(timeout):
+    end = time.time() + timeout
+    while True:
+        rem = end - time.time()
+        if rem <= 0:
+            return None
+        try:
+            line = _vision_lines.get(timeout=rem)
+        except queue.Empty:
+            return None
+        line = (line or "").strip()
+        if not line.startswith(_VISION_PREFIX):
+            continue
+        try:
+            return json.loads(line[len(_VISION_PREFIX):].strip())
+        except Exception:
+            continue
+
+
+def _vision_worker_failed(msg):
+    global _vision_failed, _vision_ready
+    log("Visao local falhou (%s); usando leitura de controles como reserva" % msg)
+    _vision_failed = True
+    _vision_ready = False
+    _vision_stop()
+
+
+def _get_vision():
+    global _vision_proc, _vision_ready, _vision_failed, _vision_lines
+    if _vision_ready and _vision_proc is not None and _vision_proc.poll() is None:
+        return True
+    if _vision_failed or not CFG.get("vision_enabled", True):
+        return False
+    with _vision_lock:
+        if _vision_ready and _vision_proc is not None and _vision_proc.poll() is None:
+            return True
+        if _vision_failed:
+            return False
+        try:
+            py = os.path.join(BASE, ".venv", "Scripts", "python.exe")
+            if not os.path.exists(py):
+                py = sys.executable
+            worker = os.path.join(BASE, "vision_worker.py")
+            if not os.path.exists(worker):
+                _vision_failed = True
+                return False
+            env = dict(os.environ)
+            env["PATH"] = os.pathsep.join(
+                [p for p in env.get("PATH", "").split(os.pathsep)
+                 if "site-packages" not in p.lower() or "nvidia" not in p.lower()])
+            env["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+            env["TOKENIZERS_PARALLELISM"] = "false"
+            env["PYTHONIOENCODING"] = "utf-8"
+            vlog = open(os.path.join(LOGS, "vision_worker.log"), "a", encoding="utf-8")
+            _vision_lines = queue.Queue()
+            t0 = time.time()
+            p = subprocess.Popen([py, worker], cwd=BASE, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=vlog, text=True, encoding="utf-8", errors="replace",
+                                 bufsize=1, env=env,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            _vision_proc = p
+
+            def _reader():
+                try:
+                    for ln in p.stdout:
+                        _vision_lines.put(ln)
+                except Exception:
+                    pass
+                _vision_lines.put("")
+
+            threading.Thread(target=_reader, daemon=True, name="vision-reader").start()
+            deadline = time.time() + 240
+            ready = None
+            while time.time() < deadline:
+                if p.poll() is not None:
+                    break
+                msg = _vision_read_msg(1.0)
+                if msg is not None and "ready" in msg:
+                    ready = msg
+                    break
+            if ready and ready.get("ready"):
+                _vision_ready = True
+                log("Visao local (SmolVLM) pronta em %.1fs (%s, worker pid=%d)" % (
+                    time.time() - t0, ready.get("device"), p.pid))
+                return True
+            err = (ready or {}).get("error", "worker nao respondeu")
+            log("Visao local indisponivel: %s" % err)
+            _vision_failed = True
+            _vision_stop()
+            return False
+        except Exception as e:
+            _vision_failed = True
+            log("Visao local indisponivel: %s" % e)
+            _vision_stop()
+            return False
+
+
+def vision_ask(image_path, question, max_new=90):
+    global _vision_req_id
+    if not _get_vision():
+        raise RuntimeError("visao local nao carregada")
+    with _vision_req_lock:
+        p = _vision_proc
+        if p is None or p.poll() is not None or not _vision_ready:
+            _vision_worker_failed("worker parado")
+            raise RuntimeError("worker de visao parado")
+        _vision_req_id += 1
+        rid = _vision_req_id
+        req = {"id": rid, "image": image_path, "question": question, "max_new": int(max_new)}
+        try:
+            p.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
+            p.stdin.flush()
+        except Exception as e:
+            _vision_worker_failed("falha ao enviar: %s" % e)
+            raise RuntimeError("worker de visao morto")
+        msg = None
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            if p.poll() is not None:
+                break
+            m = _vision_read_msg(1.0)
+            if m is None:
+                continue
+            if m.get("id") == rid:
+                msg = m
+                break
+        if msg is None:
+            _vision_worker_failed("sem resposta (timeout ou crash)")
+            raise RuntimeError("visao local nao respondeu")
+        if not msg.get("ok"):
+            raise RuntimeError(msg.get("error", "erro na visao local"))
+        return (msg.get("text") or "").strip()
+
+
+def ensure_pointer_overlay():
+    """Sobe o halo bonito do ponteiro (processo separado; sai sozinho se a porta estiver ocupada)."""
+    try:
+        py = os.path.join(BASE, ".venv", "Scripts", "pythonw.exe")
+        if not os.path.exists(py):
+            py = sys.executable
+        script = os.path.join(BASE, "pointer_overlay.py")
+        if not os.path.exists(script):
+            return
+        subprocess.Popen([py, script], cwd=BASE, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except Exception as e:
+        log("Pointer overlay nao iniciou: %s" % e)
+
+
+def screen_look(question=None, max_new=90):
+    """Enxerga a tela localmente sem tokens: OCR (RapidOCR pt) + janela ativa; SmolVLM para visual."""
+    try:
+        import pc_control
+    except Exception as e:
+        return "Não consegui acessar a tela agora, chefe."
+    shot = None
+    qlow = (question or "").lower()
+    want_text = bool(re.search(r"transcrev|\btexto\b|escrito|\ble(ia|r)?\b|ler", qlow))
+    want_visual = bool(re.search(r"descrev|imagem|foto|v[ií]deo|jogo|filme|o que (tem|h[aá]|est[aá]|acontece)|o que voc[eê] v[eê]|enxerg", qlow))
+    try:
+        shot = os.path.join(TMP, "screen_look_%d.png" % int(time.time() * 1000))
+        pc_control.take_screenshot(shot)
+        lines = []
+        try:
+            from screen_ocr import ocr_lines
+            lines = [ln for ln in ocr_lines(shot, max_lines=35) if len(ln.strip()) >= 2]
+        except Exception as e:
+            debug("ocr tela falhou: %s" % e)
+        w = pc_control.active_window() or {}
+        win = (w.get("title") or w.get("app") or "").strip()
+        text_all = " | ".join(lines)
+        vlm_txt = ""
+        if (want_visual and not want_text) or len(text_all) < 12:
+            try:
+                q = question or "Descreva em português do Brasil, em até 2 frases curtas, o que está na tela do computador."
+                vlm_txt = vision_ask(shot, q, max_new=max_new) or ""
+                low = vlm_txt.lower()
+                if any(x in low for x in ("ainda não temos", "não tenho informações", "nao tenho informacoes", "não há informações")):
+                    vlm_txt = ""
+            except Exception as e:
+                debug("screen_look visao falhou: %s" % e)
+        if vlm_txt and (not lines or len(text_all) < 12):
+            return vlm_txt
+        if want_text:
+            if lines:
+                return ("Na tela está escrito: " + " | ".join(lines[:8]))[:420]
+            if vlm_txt:
+                return vlm_txt[:360]
+        if lines:
+            key = [ln for ln in lines if len(ln) >= 6][:6] or lines[:4]
+            prefix = ("A janela ativa é %s, chefe. " % win) if win else ""
+            return (prefix + "Na tela: " + " | ".join(key))[:420]
+        if vlm_txt:
+            return vlm_txt[:360]
+        if win:
+            return "A janela ativa é %s, chefe." % win
+        return "Não consegui identificar nada na tela agora, chefe."
+    except Exception as e:
+        debug("screen_look erro: %s" % e)
+        return "Não consegui enxergar a tela agora, chefe."
+    finally:
+        try:
+            if shot and os.path.exists(shot):
+                os.remove(shot)
+        except Exception:
+            pass
+
+
+def prewarm_tts():
+    """Pre-gera frases curtas frequentes no cache XTTS para respostas locais instantaneas."""
+    if str(CFG.get("tts_engine", "xtts")).lower() != "xtts":
+        return
+    if not _get_xtts():
+        return
+    xref = _resolve_xtts_ref(CFG.get("xtts_speaker_wav"))
+    xspeed = float(CFG.get("xtts_speed", 1.1))
+    phrases = [
+        "Feito, chefe.",
+        "Pronto, chefe.",
+        "Já estou vendo, chefe.",
+        "Deixa comigo, chefe.",
+        GAME_ANNOUNCE_TEXT,
+    ]
+    import soundfile as sf
+    for ph in phrases:
+        clean = sanitize_for_speech(ph)
+        if not clean:
+            continue
+        try:
+            vtag = "|".join(str(CFG.get(k)) for k in ("xtts_temperature", "xtts_top_p", "xtts_top_k",
+                                                       "xtts_repetition_penalty", "xtts_length_penalty"))
+            key = hashlib.sha1(("xtts2|%s|%s|%s|%s" % (clean, os.path.basename(xref), xspeed, vtag)).encode("utf-8")).hexdigest()
+            cached = _cache_path(key, ".wav")
+            if cached and os.path.exists(cached) and os.path.getsize(cached) > 500:
+                continue
+            samples, sr = _xtts_synth(clean, xspeed, xref)
+            if samples is not None and len(samples) > 0 and cached:
+                tmp = os.path.join(TMP, "prewarm_%d.wav" % os.getpid())
+                sf.write(tmp, samples, sr)
+                shutil.copyfile(tmp, cached)
+                os.remove(tmp)
+                debug("TTS preaquecido: %s" % clean)
+        except Exception as e:
+            debug("prewarm falhou (%s): %s" % (ph, e))
+            break
+
+
+def _xtts_preload():
+    if _get_xtts():
+        try:
+            prewarm_tts()
+        except Exception as e:
+            debug("prewarm erro: %s" % e)
+
+
+PREWARM_PHRASES = [
+    "Feito, chefe.",
+    "Pronto, chefe.",
+    "Pronto, chefe!",
+    "Já estou vendo, chefe.",
+    "Já estou abrindo, chefe.",
+    "Deixa comigo, chefe.",
+    "Cancelado, chefe.",
+    "Modo gamer ativado, chefe!",
+]
+
+
+def prewarm_edge():
+    """Gera em cache as frases curtas do Edge TTS para responder sem esperar a rede."""
+    voice = CFG.get("voice", "pt-BR-AntonioNeural")
+    rate = CFG.get("tts_rate", "+0%")
+    pitch = CFG.get("tts_pitch", "+0Hz")
+    try:
+        _get_kokoro()
+    except Exception as e:
+        debug("kokoro preload falhou: %s" % e)
+    for ph in PREWARM_PHRASES:
+        clean = sanitize_for_speech(ph)
+        if not clean:
+            continue
+        try:
+            key = hashlib.sha1(("edge|%s|%s|%s|%s" % (clean, voice, rate, pitch)).encode("utf-8")).hexdigest()
+            cached = _cache_path(key, ".mp3")
+            if not cached or (os.path.exists(cached) and os.path.getsize(cached) > 500):
+                continue
+            tmp = os.path.join(TMP, "edge_prewarm_%d.mp3" % os.getpid())
+            if _edge_gen(clean, voice, rate, pitch, tmp):
+                shutil.copyfile(tmp, cached)
+                debug("TTS Edge preaquecido: %s" % clean)
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+        except Exception as e:
+            debug("prewarm edge falhou (%s): %s" % (ph, e))
+
+
+LOCAL_LLM_URL = "http://127.0.0.1:11434/api/chat"
+LOCAL_LLM_SYSTEM = ("Você é o Jarvis, assistente pessoal do usuário. Chame o usuário de chefe com moderação: "
+                    "no máximo uma vez por resposta e nunca repetindo 'chefe' na mesma resposta. "
+                    "Responda em português do Brasil, em até 3 frases curtas, sem markdown, sem listas, "
+                    "sem emojis e sem símbolos.")
+PC_ACTION_RE = re.compile(r"\b(navegador|aba|pagina|video|videos|volume|player|janela|tela cheia|"
+                          r"abr\w*|fech\w*|cri\w*|edit\w*|instal\w*|rod\w*|execut\w*|apag\w*|mov\w*|"
+                          r"copi\w*|salv\w*|grav\w*|reinici\w*|deslig\w*|liga\w*|mud\w*|troc\w*|escrev\w*|"
+                          r"program\w*|codigo|arquivo\w*|pasta\w*|config\w*|instal\w*)\b")
+CHAT_START_RE = re.compile(r"^(o que|qual|quais|quem|quando|onde|por que|porque|como|quanto|quantos|"
+                           r"voce|você|me explica|explica|conta|me conta|por que)\b")
+
+
+def is_chat_question(command):
+    """Pergunta de conversa (nao mexe no PC): pode ser respondida pelo modelo local, sem OpenCode."""
+    n = normalize(command)
+    if not n or PC_ACTION_RE.search(n):
+        return False
+    return bool(CHAT_START_RE.match(n)) or n.endswith("?")
+
+
+DEIXIS_RE = re.compile(r"\b(esse|essa|esses|essas|aquele|aquela|este|esta|isso|ai|ali|aí|"
+                       r"primeir[oa]|segund[oa]|terceir[oa]|quart[oa]|quint[oa]|ultim[oa]|"
+                       r"na tela|da tela|desse|dessa|daquele|daquela)\b", re.I)
+ORDINAL_RE = re.compile(r"\b(primeir[oa]|segund[oa]|terceir[oa]|quart[oa]|quint[oa]|ultim[oa])\b", re.I)
+
+
+def video_fullscreen(max_volume=False):
+    """Coloca o video do player em tela cheia pelas teclas do proprio player (YouTube e similares)."""
+    try:
+        import pc_control as pc
+        if max_volume:
+            pc.press_key("up", 20)
+        pc.press_key("f")
+        return "Feito, chefe. Coloquei o vídeo em tela cheia%s." % (", com o volume no máximo" if max_volume else "")
+    except Exception as e:
+        debug("video tela cheia falhou: %s" % e)
+        return "Não consegui colocar o vídeo em tela cheia, chefe."
+
+
+def screen_open(text):
+    """Abre/clica algo que esta na tela (pelo nome, via acessibilidade do Windows), sem pesquisar."""
+    if ORDINAL_RE.search(text):
+        return "Ainda não consigo pegar pela posição, chefe. Me fala o título ou o nome do que você quer abrir."
+    query = DEIXIS_RE.sub(" ", text)
+    query = re.sub(r"\b(o|a|os|as|um|uma|pra mim|para mim)\b", " ", query, flags=re.I)
+    query = re.sub(r"\s+", " ", query).strip(" .!?,")
+    if not query:
+        return "Qual deles você quer, chefe? Me fala o nome."
+    try:
+        import pc_control
+        if pc_control.click_element(query):
+            return "Pronto, chefe. Abri %s." % query[:40]
+    except Exception as e:
+        debug("abrir na tela falhou: %s" % e)
+    return "Não encontrei %s na tela, chefe. Me fala o nome exato." % query[:40]
+
+
+ROUTER_SYSTEM = (
+    "Você é o controlador do assistente Jarvis no PC do usuário. Converta o pedido em UMA ação JSON, "
+    "usando somente estas ações:\n"
+    '{"acao":"tocar","musica":"..."} tocar uma musica no Spotify; em musica coloque o nome da musica e tambem o artista se o usuario disser (ex: "Creepy Tyler"), sem a palavra musica; se nao disser nome, deixe musica vazia\n'
+    '{"acao":"clicar_tela","alvo":"..."} olhar a tela agora e clicar em um texto visivel (ex: nome de uma musica, botao, item da lista)\n'
+    '{"acao":"sequencia","acoes":[...]} quando o pedido tiver mais de uma acao em ordem (ex: abrir o Spotify e dar play), lista com as acoes acima, na ordem\n'
+    '{"acao":"pausar"} pausar a musica\n'
+    '{"acao":"proxima"} ir para a proxima musica\n'
+    '{"acao":"anterior"} voltar para a musica anterior\n'
+    '{"acao":"abrir_app","nome":"..."} abrir um programa ou site\n'
+    '{"acao":"fechar_app","nome":"..."} fechar um programa\n'
+    '{"acao":"pesquisar","termo":"..."} pesquisar algo na web (so se pedirem para pesquisar na internet)\n'
+    '{"acao":"spotify","alvo":"curtidas"|"busca","termo":"..."} abrir no app Spotify: as musicas curtidas, ou buscar uma playlist/musica/artista pelo nome. Use sempre que mencionarem Spotify, playlist, musicas ou curtidas\n'
+    '{"acao":"tela_cheia_video","volume_max":true|false} colocar o video do navegador em tela cheia\n'
+    '{"acao":"volume","direcao":"cima"|"baixo"|"mudo"}\n'
+    '{"acao":"ver_tela","pergunta":"..."} olhar a tela e responder\n'
+    '{"acao":"ferramenta","nome":"set_timer|add_reminder|take_note|search_notes|get_weather|system_status","args":{...}} uma ferramenta do PC: timer (args seconds), lembrete (args text e when), anotar (take_note args text), buscar anotacao (search_notes args query), clima (get_weather args city opcional), status do PC (system_status args what: cpu, ram, gpu, disk ou battery)\n'
+    '{"acao":"responder","texto":"..."} conversa ou pergunta geral, resposta curta em portugues do Brasil, chamando de chefe\n'
+    '{"acao":"perguntar","texto":"..."} quando o pedido estiver ambiguo ou faltar informacao, faca UMA pergunta curta para confirmar\n'
+    "Pense no que o usuario quis dizer, nao apenas nas palavras: corrija erros de fala e use o contexto recente.\n"
+    "Regras: abrir_app serve so para abrir programa instalado. Pedidos de pesquisa, episodio, video ou aba com um assunto usam pesquisar com o termo. "
+    "Perguntas de conhecimento (o que e, quem foi, como funciona, quanto e) usam responder com a resposta. "
+    "Abrir algo e dar play junto vira sequencia. "
+    "Exemplos:\n"
+    'Usuario: pesquisa Dragon Ball Super episodio novo -> {"acao":"pesquisar","termo":"Dragon Ball Super episodio novo"}\n'
+    'Usuario: abre o navegador e pesquisa gatos -> {"acao":"sequencia","acoes":[{"acao":"abrir_app","nome":"navegador"},{"acao":"pesquisar","termo":"gatos"}]}\n'
+    'Usuario: toca Creepy Tyler no meu Spotify -> {"acao":"tocar","musica":"Creepy Tyler"}\n'
+    'Usuario: quem foi Santos Dumont? -> {"acao":"responder","texto":"Santos Dumont foi um inventor brasileiro, pioneiro da aviação, chefe."}\n'
+    'Usuario: coloca em tela cheia com volume no maximo -> {"acao":"tela_cheia_video","volume_max":true}\n'
+    'Usuario: vai fazer frio hoje na cidade -> {"acao":"ferramenta","nome":"get_weather","args":{}}\n'
+    'Usuario: qual a previsao em Recife -> {"acao":"ferramenta","nome":"get_weather","args":{"city":"Recife"}}\n'
+    'Usuario: meu pc ta lento, quanta ram sobrando -> {"acao":"ferramenta","nome":"system_status","args":{"what":"ram"}}\n'
+    'Usuario: qual a temperatura da placa de video -> {"acao":"ferramenta","nome":"system_status","args":{"what":"gpu"}}\n'
+    'Usuario: marca um timer de 90 segundos -> {"acao":"ferramenta","nome":"set_timer","args":{"seconds":90}}\n'
+    'Usuario: me lembra amanha cedo de pagar a conta -> {"acao":"ferramenta","nome":"add_reminder","args":{"text":"pagar a conta","when":"amanha 09:00"}}\n'
+    'Usuario: guarda aqui que a senha do wifi mudou -> {"acao":"ferramenta","nome":"take_note","args":{"text":"a senha do wifi mudou"}}\n'
+    'Usuario: procura nas minhas notas sobre reuniao -> {"acao":"ferramenta","nome":"search_notes","args":{"query":"reuniao"}}\n'
+    'Usuario: coloca alguma coisa pra tocar -> {"acao":"perguntar","texto":"Qual música você quer, chefe?"}\n'
+    "Responda somente o JSON, sem texto extra."
+)
+
+
+_CONTEXT_FILE = os.path.join(BASE, "contexto_recente.json")
+
+
+def _load_context():
+    try:
+        with open(_CONTEXT_FILE, "r", encoding="utf-8") as f:
+            return [tuple(x) for x in json.load(f)][-12:]
+    except Exception:
+        return []
+
+
+_CONTEXT = _load_context()
+
+
+def remember_turn(user_text, assistant_text=""):
+    _CONTEXT.append((str(user_text or "")[:200], str(assistant_text or "")[:200]))
+    del _CONTEXT[:-12]
+    try:
+        with open(_CONTEXT_FILE, "w", encoding="utf-8") as f:
+            json.dump([list(x) for x in _CONTEXT], f, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def _route_context():
+    lines = []
+    for u, a in _CONTEXT:
+        if u:
+            lines.append("Usuario: %s" % u)
+        if a:
+            lines.append("Jarvis: %s" % a)
+    try:
+        w = (pc_control_active() or {}).get("title") or ""
+    except Exception:
+        w = ""
+    if w:
+        lines.append("Janela em foco agora: %s" % w[:120])
+    if CFG.get("screen_context", True):
+        try:
+            import pc_control as pc
+            from screen_ocr import ocr_lines
+            shot = os.path.join(TMP, "ctx_%d.png" % int(time.time() * 1000))
+            try:
+                pc.take_screenshot(shot)
+                visible = [ln for ln in ocr_lines(shot, max_lines=20) if len(ln.strip()) >= 3]
+            finally:
+                try:
+                    os.remove(shot)
+                except Exception:
+                    pass
+            if visible:
+                lines.append("Textos visiveis na tela: " + " | ".join(visible)[:600])
+        except Exception as e:
+            debug("contexto de tela falhou: %s" % e)
+    return "\n".join(lines)
+
+
+def pc_control_active():
+    import pc_control
+    return pc_control.active_window()
+
+
+def llm_route(command):
+    """Entende o pedido com o modelo local (com contexto da conversa e da tela) e devolve a acao."""
+    ctx = _route_context()
+    system = ROUTER_SYSTEM
+    if ctx:
+        system += "\nContexto recente:\n" + ctx
+    payload = {
+        "model": CFG.get("local_llm_model", "qwen2.5:3b"),
+        "stream": False,
+        "format": "json",
+        "keep_alive": "30m",
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": command}],
+        "options": {"num_predict": 140, "temperature": 0.0},
+    }
+    req = urllib.request.Request(LOCAL_LLM_URL, data=json.dumps(payload).encode("utf-8"),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=float(CFG.get("local_llm_timeout", 12))) as r:
+        data = json.loads(r.read().decode("utf-8"))
+    raw = ((data.get("message") or {}).get("content") or "").strip()
+    try:
+        act = json.loads(raw)
+    except Exception:
+        m = re.search(r"\{.*\}", raw, re.S)
+        act = json.loads(m.group(0)) if m else None
+    return act if isinstance(act, dict) and act.get("acao") else None
+
+
+def click_on_screen(alvo):
+    """Olha a tela agora (captura + OCR), acha o texto e clica nele."""
+    if not alvo:
+        return "Em que você quer que eu clique, chefe?"
+    import pc_control as pc
+    from screen_ocr import ocr_find
+    shot = os.path.join(TMP, "click_%d.png" % int(time.time() * 1000))
+    try:
+        pc.take_screenshot(shot)
+        from PIL import Image
+        sw, sh = pc.screen_size()
+        with Image.open(shot) as im:
+            iw, ih = im.size
+        hit = ocr_find(shot, alvo, min_y=int(ih * 0.2))
+        if not hit:
+            return "Não encontrei %s na tela, chefe." % alvo[:40]
+        x, y, _ = hit
+        x = int(x * sw / float(iw))
+        y = int(y * sh / float(ih))
+        pc.mouse_click(x, y)
+        return "Cliquei em %s, chefe." % alvo[:40]
+    except Exception as e:
+        debug("clicar na tela falhou: %s" % e)
+        return "Não consegui clicar agora, chefe."
+    finally:
+        try:
+            os.remove(shot)
+        except Exception:
+            pass
+
+
+def run_local_action(act, command):
+    """Executa a acao escolhida no PC. Devolve a fala de resposta."""
+    import pc_control as pc
+    a = act.get("acao")
+    if a == "sequencia":
+        partes = []
+        for sub in (act.get("acoes") or [])[:4]:
+            if isinstance(sub, dict) and sub.get("acao") and sub.get("acao") != "sequencia":
+                r = run_local_action(sub, command)
+                if r:
+                    partes.append(r)
+        return " ".join(partes) or None
+    if a == "tocar":
+        musica = str(act.get("musica") or "").strip()
+        try:
+            import jarvis_tools
+            if musica:
+                res = jarvis_tools.call_tool("spotify_play", {"query": musica, "kind": "auto"})
+            else:
+                res = jarvis_tools.call_tool("media_control", {"action": "play"})
+            if res and res.get("ok"):
+                return res.get("detail") or "Tocando, chefe."
+            return (res or {}).get("detail") or "Não consegui tocar agora, chefe."
+        except Exception as e:
+            log("jarvis_tools (tocar) falhou: %s" % e)
+            return "Não consegui tocar agora, chefe."
+    if a == "spotify":
+        alvo = str(act.get("alvo") or "").lower()
+        termo = str(act.get("termo") or "").strip()
+        try:
+            import jarvis_tools
+            if alvo == "curtidas" or re.search(r"curtid", termo, re.I):
+                res = jarvis_tools.call_tool("spotify_play", {"kind": "liked"})
+            elif termo:
+                res = jarvis_tools.call_tool("spotify_play", {"query": termo, "kind": "auto"})
+            else:
+                return "Qual playlist você quer, chefe?"
+            if res and res.get("ok"):
+                return res.get("detail") or "Pronto, chefe."
+            return (res or {}).get("detail") or "Não consegui agora, chefe."
+        except Exception as e:
+            log("jarvis_tools (spotify) falhou: %s" % e)
+            return "Não consegui agora, chefe."
+    if a == "pausar":
+        pc.media_play_pause()
+        return "Pausado, chefe."
+    if a == "proxima":
+        pc.media_next()
+        return "Próxima, chefe."
+    if a == "anterior":
+        pc.media_prev()
+        return "Voltando, chefe."
+    if a == "abrir_app":
+        nome = str(act.get("nome") or "").strip()
+        if nome:
+            res = _open_local_target(nome)
+            if res is not None:
+                return res
+            if launch_app_once(nome):
+                return "Pronto, chefe! O %s já está abrindo." % nome.title()
+        return "Não achei %s, chefe." % (nome or "isso")
+    if a == "fechar_app":
+        nome = str(act.get("nome") or "").strip()
+        return "Feito, chefe." if nome and pc.close_app(nome) else "Não achei %s aberto, chefe." % (nome or "isso")
+    if a == "pesquisar":
+        import webbrowser, urllib.parse
+        termo = str(act.get("termo") or command).strip()
+        webbrowser.open("https://www.google.com/search?q=" + urllib.parse.quote_plus(termo), new=2)
+        return "Pesquisando %s, chefe." % termo[:50]
+    if a == "tela_cheia_video":
+        return video_fullscreen(bool(act.get("volume_max")))
+    if a == "volume":
+        d = str(act.get("direcao") or "")
+        if d == "cima":
+            pc.volume_up(6)
+        elif d == "baixo":
+            pc.volume_down(6)
+        else:
+            pc.mute_toggle()
+        return "Feito, chefe."
+    if a == "ver_tela":
+        return screen_look(str(act.get("pergunta") or "") or None)
+    if a == "clicar_tela":
+        return click_on_screen(str(act.get("alvo") or "").strip())
+    if a == "ferramenta":
+        import jarvis_tools
+        nome = str(act.get("nome") or "").strip()
+        args = act.get("args") if isinstance(act.get("args"), dict) else {}
+        res = jarvis_tools.call_tool(nome, args)
+        return res.get("detail") if res else None
+    if a in ("responder", "perguntar"):
+        return str(act.get("texto") or "").strip() or None
+    return None
+
+
+def llm_extract_query(text):
+    """Pede ao modelo local o termo de pesquisa de um pedido falado (entende a intencao, nao so palavras)."""
+    payload = {
+        "model": CFG.get("local_llm_model", "qwen2.5:3b"),
+        "stream": False,
+        "keep_alive": "30m",
+        "messages": [
+            {"role": "system", "content": "Você extrai o assunto de uma pesquisa a partir de um pedido falado em português. "
+                                          "Responda somente com o termo de busca, sem aspas, sem explicações e sem pontuação."},
+            {"role": "user", "content": text},
+        ],
+        "options": {"num_predict": 24, "temperature": 0.0},
+    }
+    req = urllib.request.Request(LOCAL_LLM_URL, data=json.dumps(payload).encode("utf-8"),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=float(CFG.get("local_llm_timeout", 12))) as r:
+        data = json.loads(r.read().decode("utf-8"))
+    out = ((data.get("message") or {}).get("content") or "").strip().strip("\"'").strip(" .!?,")
+    return out or None
+
+
+def local_llm_answer(command):
+    """Resposta rapida pelo Ollama local (sem tokens de nuvem). Retorna None se o modelo nao responder."""
+    payload = {
+        "model": CFG.get("local_llm_model", "qwen2.5:3b"),
+        "stream": False,
+        "keep_alive": "30m",
+        "messages": [{"role": "system", "content": LOCAL_LLM_SYSTEM}]
+                    + [m for u, a in _CONTEXT for m in
+                       ([{"role": "user", "content": u}] if u else []) +
+                       ([{"role": "assistant", "content": a}] if a else [])]
+                    + [{"role": "user", "content": command}],
+        "options": {"num_predict": 160, "temperature": 0.6},
+    }
+    req = urllib.request.Request(LOCAL_LLM_URL, data=json.dumps(payload).encode("utf-8"),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=float(CFG.get("local_llm_timeout", 12))) as r:
+        data = json.loads(r.read().decode("utf-8"))
+    text = ((data.get("message") or {}).get("content") or "").strip()
+    return text or None
+
+
+def _ollama_ping_warm():
+    payload = {"model": CFG.get("local_llm_model", "qwen2.5:3b"), "stream": False, "keep_alive": "30m",
+               "messages": [{"role": "user", "content": "oi"}], "options": {"num_predict": 1}}
+    req = urllib.request.Request(LOCAL_LLM_URL, data=json.dumps(payload).encode("utf-8"),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=180):
+        pass
+
+
+def _safe_llm_warm():
+    """Carrega o modelo local na memoria da GPU ao iniciar. Se o Ollama nao estiver rodando, tenta subir."""
+    try:
+        _ollama_ping_warm()
+        log("LLM local pronto (modelo carregado)")
+        return
+    except Exception as e:
+        debug("LLM local nao respondeu (%s); tentando iniciar o Ollama" % e)
+    exe = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Ollama", "ollama.exe")
+    if not os.path.exists(exe):
+        log("Ollama nao encontrado; o cerebro local fica indisponivel")
+        return
+    try:
+        subprocess.Popen([exe, "serve"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        for _ in range(20):
+            time.sleep(2)
+            try:
+                _ollama_ping_warm()
+                log("Ollama iniciado pelo Jarvis; cerebro local pronto")
+                return
+            except Exception:
+                continue
+        log("Ollama nao respondeu apos tentar iniciar")
+    except Exception as e:
+        log("Falha ao iniciar o Ollama: %s" % e)
+
+
+_EDGE_DOWN_UNTIL = [0.0]
+
+
+def _edge_gen(text, voice, rate, pitch, path):
+    import edge_tts
+
+    if time.time() < _EDGE_DOWN_UNTIL[0]:
+        return False
+
+    async def _gen():
+        c = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch)
+        await c.save(path)
+
+    for attempt in range(2):
+        try:
+            asyncio.run(asyncio.wait_for(_gen(), timeout=8))
+        except Exception as e:
+            log("Edge TTS falhou (tentativa %d): %s" % (attempt + 1, e))
+            continue
+        if os.path.exists(path) and os.path.getsize(path) > 500:
+            return True
+    _EDGE_DOWN_UNTIL[0] = time.time() + 120
+    log("Edge TTS fora do ar; usando voz local por 2 min")
+    return False
+
+
+def _kokoro_say(clean, cfg, begin):
+    """Voz masculina local (Kokoro, sem internet) usada quando o Edge cai."""
+    try:
+        import soundfile as sf
+        k = _get_kokoro()
+        if k is None:
+            return False
+        samples, sr = k.create(clean, voice=cfg.get("kokoro_voice", "pm_alex"),
+                               speed=float(cfg.get("kokoro_speed", 0.95)), lang="pt-br",
+                               sentence_pause=float(cfg.get("kokoro_sentence_pause", 0.2)),
+                               clause_pause=float(cfg.get("kokoro_clause_pause", 0.09)))
+        if samples is None or len(samples) == 0:
+            return False
+        samples = _boost_tts(samples)
+        path = os.path.join(TMP, "kokoro_%d.wav" % os.getpid())
+        sf.write(path, samples, sr)
+        begin()
+        ok = play_media(path, with_levels=True, captions=(clean, _xtts_split_chunks(clean)))
+        try:
+            os.remove(path)
+        except Exception:
+            pass
+        return ok
+    except Exception as e:
+        log("Kokoro falhou: %s" % e)
+        return False
+
+
+def _edge_stream(parts, clean, voice, rate, pitch, begin, tag):
+    """Gera as frases em paralelo e toca na ordem; a 1a sai enquanto as outras ainda chegam."""
+    from concurrent.futures import ThreadPoolExecutor
+    paths = [os.path.join(TMP, "edge_%d_%d_%d.mp3" % (os.getpid(), tag, i)) for i in range(len(parts))]
+    ex = ThreadPoolExecutor(max_workers=4)
+    futs = [ex.submit(_edge_gen, parts[i], voice, rate, pitch, paths[i]) for i in range(len(parts))]
+    played = False
+    total = float(sum(max(1, len(p)) for p in parts))
+    before = 0.0
+    try:
+        for i, fut in enumerate(futs):
+            if _STOP_SPEAKING.is_set() or not fut.result():
+                break
+            begin()
+            span = max(1, len(parts[i])) / total
+            if not play_media(paths[i], with_levels=True, captions=(clean, parts),
+                              prog_base=before / total, prog_span=span):
+                break
+            before += max(1, len(parts[i]))
+            played = True
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+        for path in paths:
+            try:
+                os.remove(path)
+            except Exception:
+                pass
+    return played
+
+
+def speak(text, cfg=CFG, info=None):
+    global _tts_counter
+    _STOP_SPEAKING.clear()
+    _STOP_LISTENING.clear()
+    clean = sanitize_for_speech(text)
+    if not clean or not normalize(clean):
+        return
+    log("JARVIS: %s" % clean)
+    _tts_counter += 1
+    ok = False
+    ov_started = [False]
+
+    def _ov_begin():
+        # o painel so abre quando o audio realmente vai comecar a tocar
+        if not ov_started[0]:
+            ov_started[0] = True
+            if info is not None:
+                ov_send({"t": "info", "title": info.get("title", ""), "text": clean,
+                         "media": info.get("media", [])})
+            else:
+                ov_send({"t": "layout", "m": "compact"})
+            ov_cap("jarvis", clean)
+            ov_cap_live(clean, clean, 0.0)
+            ov_state("speaking")
+
+    engine = str(cfg.get("tts_engine", "xtts")).lower()
+    voice = cfg.get("voice", "pt-BR-AntonioNeural")
+    rate = cfg.get("tts_rate", "+0%")
+    pitch = cfg.get("tts_pitch", "+0Hz")
+
+    # 00) VoiceStudio (VoxCPM2): voz adulta, em localhost; se estiver desligado, a cadeia abaixo assume
+    if cfg.get("voz", {}).get("habilitada", False) and not _STOP_SPEAKING.is_set():
+        try:
+            import voz_voicestudio
+            vs_files = voz_voicestudio.falar(clean)
+        except Exception as e:
+            log("VoiceStudio falhou: %s" % e)
+            vs_files = None
+        if vs_files:
+            _ov_begin()
+            for vs_file in vs_files:
+                if _STOP_SPEAKING.is_set():
+                    break
+                play_media(vs_file, with_levels=True)
+            ok = True
+            log("Voz: VoiceStudio (VoxCPM2)")
+    # 0) XTTS-v2: voz humana por clonagem zero-shot (GPU), a mais natural
+    if engine == "xtts" and not ok:
+        xref = _resolve_xtts_ref(cfg.get("xtts_speaker_wav"))
+        xspeed = float(cfg.get("xtts_speed", 1.0))
+        wav = os.path.join(TMP, "tts_%d_%d.wav" % (os.getpid(), _tts_counter))
+        try:
+            vtag = "|".join(str(CFG.get(k)) for k in ("xtts_temperature", "xtts_top_p", "xtts_top_k",
+                                                       "xtts_repetition_penalty", "xtts_length_penalty"))
+            key = hashlib.sha1(("xtts2|%s|%s|%s|%s" % (clean, os.path.basename(xref), xspeed, vtag)).encode("utf-8")).hexdigest()
+            cached = _cache_path(key, ".wav")
+            if cached and os.path.exists(cached) and os.path.getsize(cached) > 500:
+                debug("TTS XTTS em cache")
+                _ov_begin()
+                ok = play_media(cached, with_levels=True, captions=(clean, _xtts_split_chunks(clean)))
+            if not ok:
+                import numpy as np, soundfile as sf
+                parts = _xtts_split_chunks(clean)
+                if len(parts) > 1 and cfg.get("xtts_stream", True):
+                    # streaming por frase: a 1a frase ja toca enquanto as proximas sao geradas na GPU
+                    q = queue.Queue()
+                    full_buf = []
+
+                    def _gen_parts_x():
+                        sr_last = 24000
+                        try:
+                            for i, part in enumerate(parts):
+                                if _STOP_SPEAKING.is_set():
+                                    break
+                                samples, sr = _xtts_synth(part, xspeed, xref)
+                                sr_last = sr
+                                full_buf.append(samples)
+                                wp = os.path.join(TMP, "xtts_%d_%d_%d.wav" % (os.getpid(), _tts_counter, i))
+                                sf.write(wp, samples, sr)
+                                if _STOP_SPEAKING.is_set():
+                                    try:
+                                        os.remove(wp)
+                                    except Exception:
+                                        pass
+                                    break
+                                q.put((i, wp))
+                        except Exception as e:
+                            log("XTTS stream erro: %s" % e)
+                        finally:
+                            q.put(None)
+                            if cached and full_buf and len(full_buf) == len(parts):
+                                try:
+                                    gap = np.zeros(int(0.08 * sr_last), dtype=np.float32)
+                                    joined = []
+                                    for j, s in enumerate(full_buf):
+                                        if j:
+                                            joined.append(gap)
+                                        joined.append(s)
+                                    tmp_full = os.path.join(TMP, "xtts_%d_%d_full.wav" % (os.getpid(), _tts_counter))
+                                    sf.write(tmp_full, np.concatenate(joined), sr_last)
+                                    shutil.copyfile(tmp_full, cached)
+                                    os.remove(tmp_full)
+                                except Exception:
+                                    pass
+
+                    threading.Thread(target=_gen_parts_x, daemon=True).start()
+                    played_any = False
+                    while True:
+                        if _STOP_SPEAKING.is_set():
+                            break
+                        try:
+                            item = q.get(timeout=0.05)
+                        except queue.Empty:
+                            continue
+                        if item is None:
+                            break
+                        i, wp = item
+                        if not wp:
+                            continue
+                        try:
+                            if _STOP_SPEAKING.is_set():
+                                break
+                            if os.path.exists(wp) and os.path.getsize(wp) > 500:
+                                _ov_begin()
+                                try:
+                                    ov_cap_live(parts[i], clean, round(i / float(max(1, len(parts))), 3))
+                                except Exception:
+                                    pass
+                                if play_media(wp, with_levels=True):
+                                    played_any = True
+                                else:
+                                    break
+                            if _STOP_SPEAKING.is_set():
+                                break
+                        finally:
+                            try:
+                                os.remove(wp)
+                            except Exception:
+                                pass
+                    ok = played_any
+                else:
+                    samples, sr = _xtts_synth(clean, xspeed, xref)
+                    if samples is not None and len(samples) > 0:
+                        sf.write(wav, samples, sr)
+                        if os.path.exists(wav) and os.path.getsize(wav) > 500:
+                            if cached:
+                                try:
+                                    shutil.copyfile(wav, cached)
+                                except Exception:
+                                    pass
+                            _ov_begin()
+                            ok = play_media(wav, with_levels=True, captions=(clean, _xtts_split_chunks(clean)))
+        except Exception as e:
+            log("XTTS falhou: %s" % e)
+        finally:
+            try:
+                if os.path.exists(wav):
+                    os.remove(wav)
+            except Exception:
+                pass
+
+    # 1) Canora Portuguese (voz rafael: masculina adulta, grave e calma)
+    if (engine == "canora" or (engine == "xtts" and not ok)) and not _STOP_SPEAKING.is_set():
+        cvoice = cfg.get("canora_voice", "rafael")
+        cspeed = float(cfg.get("canora_speed", 1.05))
+        wav = os.path.join(TMP, "tts_%d_%d.wav" % (os.getpid(), _tts_counter))
+        try:
+            key = hashlib.sha1(("canora|%s|%s|%s" % (clean, cvoice, cspeed)).encode("utf-8")).hexdigest()
+            cached = _cache_path(key, ".wav")
+            if cached and os.path.exists(cached) and os.path.getsize(cached) > 500:
+                debug("TTS Canora em cache")
+                _ov_begin()
+                ok = play_media(cached, with_levels=True, captions=(clean, _xtts_split_chunks(clean)))
+            if not ok:
+                import numpy as np, soundfile as sf
+                parts = _canora_split_sentences(clean)
+                if len(parts) > 1 and cfg.get("canora_stream", True):
+                    # streaming por frase: comeca a tocar a 1a frase enquanto as proximas sao geradas
+                    q = queue.Queue()
+                    full_buf = []
+
+                    def _gen_parts():
+                        sr_last = 24000
+                        try:
+                            for i, part in enumerate(parts):
+                                if _STOP_SPEAKING.is_set():
+                                    break
+                                r = _canora_synth(part, cvoice, cspeed)
+                                if r is None:
+                                    q.put((i, None))
+                                    continue
+                                samples, sr = r
+                                sr_last = sr
+                                full_buf.append(samples)
+                                wp = os.path.join(TMP, "tts_%d_%d_%d.wav" % (os.getpid(), _tts_counter, i))
+                                sf.write(wp, samples, sr)
+                                if _STOP_SPEAKING.is_set():
+                                    try:
+                                        os.remove(wp)
+                                    except Exception:
+                                        pass
+                                    break
+                                q.put((i, wp))
+                        except Exception as e:
+                            log("Canora stream erro: %s" % e)
+                        finally:
+                            q.put(None)
+                            if cached and full_buf and len(full_buf) == len(parts):
+                                try:
+                                    gap = np.zeros(int(0.18 * sr_last), dtype=np.float32)
+                                    joined = []
+                                    for j, s in enumerate(full_buf):
+                                        if j:
+                                            joined.append(gap)
+                                        joined.append(s)
+                                    tmp_full = os.path.join(TMP, "tts_%d_%d_full.wav" % (os.getpid(), _tts_counter))
+                                    sf.write(tmp_full, np.concatenate(joined), sr_last)
+                                    shutil.copyfile(tmp_full, cached)
+                                    os.remove(tmp_full)
+                                except Exception:
+                                    pass
+
+                    threading.Thread(target=_gen_parts, daemon=True).start()
+                    played_any = False
+                    while True:
+                        if _STOP_SPEAKING.is_set():
+                            break
+                        try:
+                            item = q.get(timeout=0.05)
+                        except queue.Empty:
+                            continue
+                        if item is None:
+                            break
+                        i, wp = item
+                        if not wp:
+                            continue
+                        try:
+                            if _STOP_SPEAKING.is_set():
+                                break
+                            if os.path.exists(wp) and os.path.getsize(wp) > 500:
+                                _ov_begin()
+                                try:
+                                    ov_cap_live(parts[i], clean, round(i / float(max(1, len(parts))), 3))
+                                except Exception:
+                                    pass
+                                if play_media(wp, with_levels=True):
+                                    played_any = True
+                                else:
+                                    break
+                            if _STOP_SPEAKING.is_set():
+                                break
+                        finally:
+                            try:
+                                os.remove(wp)
+                            except Exception:
+                                pass
+                    ok = played_any
+                else:
+                    res = _canora_synth(clean, cvoice, cspeed)
+                    if res is not None:
+                        samples, sr = res
+                        sf.write(wav, samples, sr)
+                        if os.path.exists(wav) and os.path.getsize(wav) > 500:
+                            if cached:
+                                try:
+                                    shutil.copyfile(wav, cached)
+                                except Exception:
+                                    pass
+                            _ov_begin()
+                            ok = play_media(wav, with_levels=True, captions=(clean, _xtts_split_chunks(clean)))
+        except Exception as e:
+            log("Canora falhou: %s" % e)
+        finally:
+            try:
+                if os.path.exists(wav):
+                    os.remove(wav)
+            except Exception:
+                pass
+
+    # 2) Kokoro ONNX: voz neural local, masculina pt-BR (reserva / alternativa)
+    if (engine == "kokoro" or (engine in ("canora", "xtts") and not ok)) and not _STOP_SPEAKING.is_set():
+        kvoice = cfg.get("kokoro_voice", "pm_alex")
+        kspeed = float(cfg.get("kokoro_speed", 0.95))
+        ksp = float(cfg.get("kokoro_sentence_pause", 0.2))
+        kcp = float(cfg.get("kokoro_clause_pause", 0.09))
+        wav = os.path.join(TMP, "tts_%d_%d.wav" % (os.getpid(), _tts_counter))
+        try:
+            key = hashlib.sha1(("kokoro|%s|%s|%s|%s|%s" % (clean, kvoice, kspeed, ksp, kcp)).encode("utf-8")).hexdigest()
+            cached = _cache_path(key, ".wav")
+            if cached and os.path.exists(cached) and os.path.getsize(cached) > 500:
+                debug("TTS Kokoro em cache")
+                _ov_begin()
+                ok = play_media(cached, with_levels=True, captions=(clean, _xtts_split_chunks(clean)))
+            if not ok:
+                k = _get_kokoro()
+                if k is not None:
+                    import soundfile as sf
+                    samples, sr = k.create(clean, voice=kvoice, speed=kspeed, lang="pt-br",
+                                           sentence_pause=ksp, clause_pause=kcp)
+                    if samples is not None and len(samples) > 0:
+                        samples = _boost_tts(samples)
+                        sf.write(wav, samples, sr)
+                        if os.path.exists(wav) and os.path.getsize(wav) > 500:
+                            if cached:
+                                try:
+                                    shutil.copyfile(wav, cached)
+                                except Exception:
+                                    pass
+                            _ov_begin()
+                            ok = play_media(wav, with_levels=True, captions=(clean, _xtts_split_chunks(clean)))
+        except Exception as e:
+            log("Kokoro falhou: %s" % e)
+        finally:
+            try:
+                if os.path.exists(wav):
+                    os.remove(wav)
+            except Exception:
+                pass
+
+    # 2) Edge TTS (online) como reserva
+    if not ok and not _STOP_SPEAKING.is_set():
+        mp3 = os.path.join(TMP, "tts_%d_%d.mp3" % (os.getpid(), _tts_counter))
+        try:
+            key = hashlib.sha1(("edge|%s|%s|%s|%s" % (clean, voice, rate, pitch)).encode("utf-8")).hexdigest()
+            cached = _cache_path(key, ".mp3")
+            if cached and os.path.exists(cached) and os.path.getsize(cached) > 500:
+                debug("TTS Edge em cache")
+                _ov_begin()
+                ok = play_media(cached, with_levels=True, captions=(clean, _xtts_split_chunks(clean)))
+            if not ok:
+                parts = _xtts_split_chunks(clean)
+                if len(parts) > 1:
+                    ok = _edge_stream(parts, clean, voice, rate, pitch, _ov_begin, _tts_counter)
+                else:
+                    if _edge_gen(clean, voice, rate, pitch, mp3):
+                        if cached:
+                            try:
+                                shutil.copyfile(mp3, cached)
+                            except Exception:
+                                pass
+                        _ov_begin()
+                        ok = play_media(mp3, with_levels=True, captions=(clean, parts))
+        except Exception as e:
+            log("Edge TTS falhou: %s" % e)
+        finally:
+            try:
+                if os.path.exists(mp3):
+                    os.remove(mp3)
+            except Exception:
+                pass
+
+    # 2b) Edge caiu: Kokoro masculino local antes do SAPI feminino
+    if not ok and not _STOP_SPEAKING.is_set():
+        log("Edge indisponivel; usando voz masculina local (Kokoro)")
+        ok = _kokoro_say(clean, cfg, _ov_begin)
+
+    # 3) SAPI local (ultimo recurso)
+    if not ok and not _STOP_SPEAKING.is_set():
+        log("Usando voz local (SAPI) como reserva")
+        _ov_begin()
+        fallback_sapi(clean)
+    ov_state("listening")
+    _STOP_SPEAKING.clear()
+
+
+# ----------------------------------------------------------------------------
+# OpenCode
+# ----------------------------------------------------------------------------
+def find_opencode():
+    cands = []
+    appdata = os.environ.get("APPDATA", "")
+    for pat in [os.path.join(appdata, "rune-opencode.stable", "cli", "*", "opencode-cli.exe"),
+                os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "opencode", "**", "opencode*.exe")]:
+        cands.extend(glob.glob(pat, recursive=True))
+    if cands:
+        cands.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+        return cands[0]
+    return shutil.which("opencode") or "opencode"
+
+
+OPENCODE = find_opencode()
+OPENCODE_CWD = os.environ.get("USERPROFILE") or os.path.expanduser("~")
+
+
+def load_state():
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_state(st):
+    try:
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def _oc_session_bucket(model):
+    m = (model or "").strip().lower()
+    return m.split("/", 1)[0] if "/" in m else "default"
+
+
+def _oc_session_entry(st, bucket):
+    sessions = st.get("sessions")
+    if isinstance(sessions, dict) and isinstance(sessions.get(bucket), dict):
+        return sessions[bucket]
+    # compatibilidade: estado antigo tinha uma sessao unica (bucket opencode)
+    if bucket != "nim" and st.get("session_id"):
+        return {"session_id": st.get("session_id"), "session_date": st.get("session_date"),
+                "last_used": st.get("last_used")}
+    return {}
+
+
+def _oc_save_session(st, bucket, session_id, today):
+    entry = {"session_id": session_id, "session_date": today, "last_used": time.time()}
+    sessions = st.get("sessions")
+    if not isinstance(sessions, dict):
+        sessions = {}
+    sessions[bucket] = entry
+    st["sessions"] = sessions
+    if bucket != "nim":
+        st["session_id"] = session_id
+        st["session_date"] = today
+        st["last_used"] = entry["last_used"]
+    save_state(st)
+
+
+def reset_session(bucket=None):
+    st = load_state()
+    if bucket is None:
+        st.pop("session_id", None)
+        st.pop("session_date", None)
+        st.pop("last_used", None)
+        st.pop("sessions", None)
+    else:
+        sessions = st.get("sessions")
+        if isinstance(sessions, dict):
+            sessions.pop(bucket, None)
+            st["sessions"] = sessions
+        if bucket != "nim":
+            st.pop("session_id", None)
+            st.pop("session_date", None)
+            st.pop("last_used", None)
+    save_state(st)
+
+
+_oc_lock = threading.Lock()
+_oc_proc = None
+_oc_cancel_flag = False
+
+
+def _kill_tree(pid):
+    try:
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=10)
+    except Exception:
+        pass
+
+
+def cancel_opencode():
+    global _oc_cancel_flag
+    with _oc_lock:
+        p = _oc_proc
+        if p is None or p.poll() is not None:
+            return False
+        _oc_cancel_flag = True
+    _kill_tree(p.pid)
+    return True
+
+
+_OC_QUOTA = object()
+_OC_QUOTA_UNTIL = [0.0]
+_QUOTA_RE = re.compile(
+    r"freelimitgoactiveerror|free usage limit|go-active|status\W{0,4}(402|429)|\b(402|429)\b|"
+    r"quota|insufficient|credit|credito|crédito|balance|saldo|billing|rate.?limit|usage.?limit|"
+    r"limit.?reached|too many requests|payment required|extra.?usage|use_balance|limitname|"
+    r"entitlement|subscription required|retry-after", re.I)
+
+
+def is_quota_text(text):
+    return bool(_QUOTA_RE.search(text or ""))
+
+
+def oc_primary_now():
+    """OpenCode so e o principal enquanto houver credito. Sem credito, a camada local assume."""
+    if CFG.get("force_no_cloud", False):
+        return False
+    if not CFG.get("opencode_primary", False):
+        return False
+    return time.time() >= _OC_QUOTA_UNTIL[0]
+
+
+def _mark_oc_quota():
+    mins = float(CFG.get("opencode_quota_cooldown_minutes", 30))
+    _OC_QUOTA_UNTIL[0] = time.time() + mins * 60.0
+    log("OpenCode sem credito: IA local assume por %d min" % int(mins))
+
+
+def _oc_order_models(command):
+    """Pedidos de informacao/midia vao primeiro aos modelos com visao (OpenCode free);
+    comandos gerais vao primeiro ao NIM (rapido, sem anexar captura de tela)."""
+    models = list(CFG.get("opencode_models") or [CFG.get("opencode_model") or "nim/nvidia/nemotron-3.5-super-vl-120b-a12b"])
+    if not looks_like_info(command):
+        return models
+    prefixes = CFG.get("opencode_info_prefixes")
+    if prefixes is None:
+        prefixes = ["opencode/"]
+    pref = [str(p).strip().lower() for p in prefixes if str(p).strip()]
+    if not pref:
+        return models
+    first = [m for m in models if any(str(m).lower().startswith(p) for p in pref)]
+    rest = [m for m in models if m not in first]
+    return first + rest if first else models
+
+
+def run_opencode(command, retry=True):
+    models = _oc_order_models(command)
+    saw_quota = False
+    saw_fail = False
+    if CFG.get("force_no_cloud", False):
+        models = []
+    for model in models:
+        res = _run_opencode_model(command, model, retry)
+        if res is _OC_QUOTA:
+            saw_quota = True
+            log("OpenCode sem credito no modelo %s, tentando o proximo" % model)
+            continue
+        if res is not _OC_FAIL:
+            return res
+        saw_fail = True
+        log("OpenCode falhou no modelo %s, tentando o proximo" % model)
+    # nenhum modelo devolveu texto: a nuvem esta inutil agora
+    if saw_quota:
+        _mark_oc_quota()
+    # sem credito (ou OpenCode falhou sem texto): a IA local recebe o pedido e executa a acao
+    if CFG.get("local_llm_enabled", True):
+        try:
+            act = llm_route(command)
+            if act and act.get("acao") not in (None, "responder", "perguntar"):
+                log("Fallback IA local: acao %s" % act.get("acao"))
+                ans = run_local_action(act, command)
+                if ans:
+                    return ans
+        except Exception as e:
+            log("Fallback IA local (acao) falhou: %s" % e)
+    try:
+        loc = local_command(command, time.time())
+        if loc is not None and loc[0] and loc[1] not in ("exit", "reset", "morning"):
+            log("Fallback local: comando local atendeu")
+            return loc[0]
+    except Exception as e:
+        log("Fallback local (comandos) falhou: %s" % e)
+    if CFG.get("local_llm_enabled", True):
+        try:
+            ans = local_llm_answer(command)
+            if ans:
+                log("Fallback: resposta pela IA local")
+                return ans
+        except Exception as e:
+            log("IA local indisponivel no fallback (%s)" % e)
+    if saw_fail and not saw_quota:
+        return "Desculpe, chefe, não consegui processar isso agora."
+    return "Estou sem crédito em todos os modelos do OpenCode e a IA local não respondeu, chefe."
+
+
+_OC_FAIL = object()
+
+
+def _oc_model_skips_screen(model):
+    m = (model or "").strip().lower()
+    prefixes = CFG.get("opencode_screen_skip_prefixes")
+    if prefixes is None:
+        prefixes = ["nim/"]
+    return any(m.startswith(str(p).strip().lower()) for p in prefixes if str(p).strip())
+
+
+def _run_opencode_model(command, model, retry=True):
+    global _oc_proc, _oc_cancel_flag
+    st = load_state()
+    today = datetime.date.today().isoformat()
+    bucket = _oc_session_bucket(model)
+    cmd = [OPENCODE, "run", "--auto", "--agent", "jarvis", "--format", "json", "--title", "Jarvis (voz)"]
+    if model:
+        cmd += ["--model", model]
+    idle_reset = float(CFG.get("session_idle_reset_minutes", 45)) * 60.0
+    sess = _oc_session_entry(st, bucket)
+    last_used = float(sess.get("last_used") or time.time())
+    if (sess.get("session_id") and sess.get("session_date") == today
+            and (idle_reset <= 0 or time.time() - last_used <= idle_reset)):
+        cmd += ["--session", sess["session_id"]]
+    now = datetime.datetime.now()
+    msg = ("[Mensagem recebida por voz em %s, %s. Pode haver erros de transcrição; use o contexto.] %s"
+           % (now.strftime("%d/%m/%Y %H:%M"), date_text(now), command))
+    if CFG.get("opencode_screen", False) and not _oc_model_skips_screen(model):
+        try:
+            import pc_control as pc
+            shot = pc.take_screenshot(os.path.join(TMP, "tela_atual.png"), max_width=int(CFG.get("opencode_screen_width", 1280)))
+            cmd += ["--file", shot]
+        except Exception as e:
+            log("Captura da tela falhou: %s" % e)
+    cmd.append(msg)
+    debug("opencode cmd: %s" % " ".join(cmd[:-1]))
+    t0 = time.time()
+    with _oc_lock:
+        _oc_cancel_flag = False
+    p = None
+    out = ""
+    err = ""
+    try:
+        p = subprocess.Popen(cmd, cwd=OPENCODE_CWD, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True, encoding="utf-8", errors="replace",
+                             creationflags=subprocess.CREATE_NO_WINDOW)
+        with _oc_lock:
+            _oc_proc = p
+        try:
+            out, err = p.communicate(timeout=float(CFG.get("opencode_timeout", 240)))
+        except subprocess.TimeoutExpired:
+            _kill_tree(p.pid)
+            try:
+                out, err = p.communicate(timeout=5)
+            except Exception:
+                out, err = "", ""
+            log("OpenCode timeout")
+            return "Desculpe, chefe, isso demorou demais e eu cancelei."
+    except Exception as e:
+        log("OpenCode erro ao executar: %s" % e)
+        return "Desculpe, chefe, tive um problema ao rodar o assistente."
+    finally:
+        with _oc_lock:
+            if _oc_proc is p:
+                _oc_proc = None
+    if _oc_cancel_flag:
+        log("OpenCode cancelado")
+        return "Tarefa cancelada, chefe."
+    out = out or ""
+    err = err or ""
+    session_id = None
+    texts = []
+    for line in out.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except Exception:
+            continue
+        if ev.get("sessionID"):
+            session_id = ev["sessionID"]
+        if ev.get("type") == "text":
+            part = ev.get("part") or {}
+            if part.get("type") == "text" and part.get("text"):
+                texts.append(part["text"].strip())
+    if session_id:
+        _oc_save_session(st, bucket, session_id, today)
+    text = " ".join(t for t in texts if t).strip()
+    elapsed = time.time() - t0
+    if not text:
+        tail = (err or out)[-500:]
+        log("OpenCode sem texto (modelo=%s, rc=%s, %.1fs): %s" % (model, p.returncode if p else "?", elapsed, tail.replace("\n", " ")))
+        low = (err + " " + out).lower()
+        # imagem enviada a provedor sem visao (ex.: NIM 503 na triagem): limpa a sessao do provedor
+        if "content safety screening" in low:
+            reset_session(bucket)
+            return _OC_FAIL
+        # sessao invalida? tentar de novo com sessao nova
+        if retry and ("session" in err.lower() or "not found" in err.lower()):
+            reset_session(bucket)
+            return _run_opencode_model(command, model, retry=False)
+        if is_quota_text(low):
+            return _OC_QUOTA
+        return _OC_FAIL
+    log("OpenCode ok em %.1fs (modelo=%s, session=%s)" % (elapsed, model, session_id))
+    debug("OpenCode texto: %r" % text)
+    return text
+
+
+# ----------------------------------------------------------------------------
+# Audio: decode / deteccao / modelos
+# ----------------------------------------------------------------------------
+def decode16k(path):
+    import av
+    import numpy as np
+    out = []
+    with av.open(path) as container:
+        stream = container.streams.audio[0]
+        res = av.AudioResampler(format="s16", layout="mono", rate=SR)
+        for frame in container.decode(stream):
+            for f in res.resample(frame):
+                out.append(f.to_ndarray().reshape(-1))
+        for f in res.resample(None):
+            out.append(f.to_ndarray().reshape(-1))
+    return np.concatenate(out).astype(np.int16) if out else np.zeros(0, dtype=np.int16)
+
+
+def has_wake(text):
+    return has_wake_leading(text)
+
+
+def wake_candidate(text):
+    """Triagem barata (modelo base) para chamar a confirmacao com o modelo small."""
+    n = normalize(text)
+    words = n.split()
+    head = words[:8]
+    for w in head:
+        if is_wake_word(w):
+            return True
+        if len(w) >= 4 and w[:3] in ("jar", "jer", "jav", "jha", "cha", "xar", "alv", "arv", "gar", "ger", "gra", "gab", "jab", "car", "kar"):
+            return True
+        if w in ("avise", "avisa", "revisa", "revisar", "revisou", "revise"):
+            return True
+    joined = " ".join(head)
+    if re.search(r"\b(ja|hoje|oi|ei|hey|ah)\s+(avise|revis|arvis|alviz|a vis|vis|wis|jarvis|jervis|charvis)\b", joined):
+        return True
+    return False
+
+
+def _setup_cuda_dlls():
+    """Adiciona as DLLs do CUDA (cublas/cudnn) instaladas via pip ao PATH do processo."""
+    base = os.path.join(sys.prefix, "Lib", "site-packages", "nvidia")
+    if not os.path.isdir(base):
+        return False
+    found = False
+    for sub in ("cublas", "cudnn", "cuda_nvrtc"):
+        p = os.path.join(base, sub, "bin")
+        if os.path.isdir(p):
+            found = True
+            if p not in os.environ.get("PATH", ""):
+                os.environ["PATH"] = p + os.pathsep + os.environ.get("PATH", "")
+            try:
+                os.add_dll_directory(p)
+            except Exception:
+                pass
+    return found
+
+
+class Engine:
+    def __init__(self):
+        import numpy as np
+        self.np = np
+        log("Carregando modelos de voz...")
+        t0 = time.time()
+        from openwakeword.model import Model as WakeModel
+        self.wake = WakeModel(wakeword_models=[WAKE_WORD_MODEL], inference_framework="onnx")
+        from faster_whisper import WhisperModel
+        import onnxruntime as ort
+        ort.set_default_logger_severity(3)
+        import openwakeword as _oww
+        self.vad_path = os.path.join(os.path.dirname(_oww.__file__), "resources", "models", "silero_vad.onnx")
+        self.vad_sess = ort.InferenceSession(self.vad_path, providers=["CPUExecutionProvider"])
+        self._vad_reset()
+        threads = int(CFG.get("whisper_threads", 8))
+        self._small_lock = threading.Lock()
+        self.whisper_gpu = False
+        self.base = None
+        self.small = None
+        # GPU (CUDA): muito mais rapida que a CPU; cai para CPU sozinho se nao der
+        wanted = str(CFG.get("whisper_device", "auto")).lower()
+        use_gpu = False
+        if wanted != "cpu":
+            try:
+                _setup_cuda_dlls()
+                import ctranslate2
+                use_gpu = ctranslate2.get_cuda_device_count() > 0
+            except Exception as e:
+                debug("CUDA nao disponivel: %s" % e)
+        if use_gpu:
+            try:
+                t1 = time.time()
+                self.small = WhisperModel(CFG.get("whisper_small", "small"), device="cuda", compute_type="float16",
+                                          download_root=MODELS, cpu_threads=threads, num_workers=1)
+                # aquecimento: carrega os kernels CUDA para a primeira ativacao ja ser rapida
+                try:
+                    self.transcribe(np.zeros(SR // 2, dtype=np.int16), self.small, beam=1)
+                except Exception:
+                    pass
+                self.whisper_gpu = True
+                log("Whisper %s na GPU (CUDA float16) em %.1fs" % (CFG.get("whisper_small", "small"), time.time() - t1))
+            except Exception as e:
+                log("Falha ao iniciar Whisper na GPU (%s); usando CPU" % e)
+                self.small = None
+        if self.small is None:
+            self.base = WhisperModel(CFG.get("whisper_wake", "base"), device="cpu", compute_type="int8",
+                                     download_root=MODELS, cpu_threads=threads, num_workers=1)
+            cpu_model = CFG.get("whisper_cpu_model", "small") or "small"
+            self.small = WhisperModel(cpu_model, device="cpu", compute_type="int8",
+                                      download_root=MODELS, cpu_threads=threads, num_workers=1)
+        from concurrent.futures import ThreadPoolExecutor
+        self._wake_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wake")
+        self._ka_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="keepalive")
+        self._wake_q = queue.Queue()
+        self._wake_busy = False
+        self._wake_busy_since = 0.0
+        self._wake_ignore_before = 0.0
+        self.follow_until = 0.0
+        self._follow_logged_until = 0.0
+        self.follow_turns = 0
+        self.job = None
+        self.queued_command = None
+        self.pending_confirm = None
+        self._last_cmd_sig = ""
+        self._last_cmd_t = 0.0
+        self._stt_fail = 0
+        self._ka_t = time.time()
+        self._status_t = time.time()
+        self._nf = 6.0
+        self._agc_peak = 0.0
+        self._agc_gain = 1.0
+        self._agc_log_t = 0.0
+        self._last_rms = 0
+        self._rec_stats = {}
+        self._init_audio()
+        log("Modelos carregados em %.1fs" % (time.time() - t0))
+
+    def _init_audio(self):
+        import sounddevice as sd
+        self.sd = sd
+        self.q = queue.Queue(maxsize=4000)
+        self.ring = deque(maxlen=70)  # ~5.6s de frames de 80ms
+        self.stream = None
+        self._dev_name = None
+        self._last_frame = time.time()
+        self._last_nonzero = time.time()
+        self._health_t = 0.0
+        self._reopen_t = 0.0
+        self._opened_t = time.time()
+        self._frozen_sig = None
+        self._frozen_since = 0.0
+
+    def _callback(self, indata, frames, time_info, status):
+        _t = time.time()
+        self._last_frame = _t
+        try:
+            # buffer congelado (driver dormiu e devolve sempre o mesmo quadro)
+            sig = indata.tobytes()
+            if sig != self._frozen_sig:
+                self._frozen_sig = sig
+                self._frozen_since = _t
+        except Exception:
+            pass
+        if _t < _MUTE_UNTIL:
+            return
+        if status:
+            debug("audio status: %s" % status)
+        try:
+            out = self._agc(indata)
+            try:
+                # "vivo" = nivel acima do ruido de dither (rms 0/1), ja com o ganho automatico
+                arr = self.np.frombuffer(out, dtype=self.np.int16)
+                r = float(self.np.sqrt(self.np.mean(arr.astype(self.np.float32) ** 2))) if len(arr) else 0.0
+                if r >= float(CFG.get("mic_dead_rms", 2.0)):
+                    self._last_nonzero = _t
+            except Exception:
+                pass
+            self.q.put_nowait(out)
+        except queue.Full:
+            pass
+
+    def _agc(self, indata):
+        """Ganho automatico: microfone fraco/ruim chega com volume util para o detector de voz,
+        a palavra de ativacao e a gravacao. Sobe devagar, desce na hora."""
+        if not CFG.get("mic_agc", True):
+            return bytes(indata)
+        try:
+            np = self.np
+            a = indata.reshape(-1).astype(np.float32)
+            r = float(np.sqrt(np.mean(a * a))) if len(a) else 0.0
+            floor = float(CFG.get("mic_agc_floor", 150))
+            target = float(CFG.get("mic_agc_target", 1500))
+            gmax = float(CFG.get("mic_agc_max_gain", 10))
+            # pico recente (meia-vida ~15 s), nunca abaixo do piso: silencio nao vira ganho enorme
+            self._agc_peak = max(r, self._agc_peak * 0.994, floor)
+            g_t = min(gmax, max(1.0, target / self._agc_peak))
+            if g_t < self._agc_gain:
+                self._agc_gain = g_t
+            else:
+                self._agc_gain += (g_t - self._agc_gain) * 0.02
+            g = self._agc_gain
+            if g < 1.05:
+                return bytes(indata)
+            return (a * g).clip(-32768, 32767).astype(np.int16).tobytes()
+        except Exception:
+            return bytes(indata)
+
+    def start_stream(self):
+        dev = CFG.get("input_device", None)
+        if isinstance(dev, str):
+            # permite escolher pelo nome (trecho do nome) em vez do indice
+            names = [(i, d["name"]) for i, d in enumerate(self.sd.query_devices()) if d["max_input_channels"] > 0]
+            match = [i for i, n in names if dev.lower() in n.lower()]
+            if match:
+                dev = match[0]
+            else:
+                log("AVISO: microfone %r nao encontrado; usando o padrao do Windows" % dev)
+                dev = None
+        saved = getattr(self, "_dev_name", None)
+        if saved:
+            # reabertura: o indice pode ter mudado (Windows reordena); acha o mesmo microfone pelo nome
+            try:
+                cur = None
+                if isinstance(dev, int):
+                    try:
+                        cur = self.sd.query_devices(dev)["name"]
+                    except Exception:
+                        cur = None
+                if cur != saved:
+                    cands = [i for i, d in enumerate(self.sd.query_devices())
+                             if d["max_input_channels"] > 0 and d["name"] == saved]
+                    if cands:
+                        log("Microfone %r agora esta no indice %d (antes: %r)" % (saved, cands[0], dev))
+                        dev = cands[0]
+            except Exception as e:
+                debug("busca do microfone por nome falhou: %s" % e)
+        try:
+            self.stream = self.sd.InputStream(samplerate=SR, channels=1, dtype="int16", blocksize=BLOCK,
+                                              device=dev, callback=self._callback)
+            self.stream.start()
+            name = self.sd.query_devices(dev if dev is not None else self.sd.default.device[0])["name"]
+            self._dev_name = name
+            self._last_frame = time.time()
+            self._last_nonzero = time.time()
+            self._opened_t = time.time()
+            self._frozen_sig = None
+            self._frozen_since = 0.0
+            log("Microfone ativo: %s" % name)
+        except Exception as e:
+            log("ERRO ao abrir microfone (device=%r): %s" % (dev, e))
+            raise
+
+    def reopen_stream(self, reason):
+        """Fecha e abre o microfone de novo (driver dormindo, dispositivo trocado, fone reconectado)."""
+        log("Microfone: %s; reabrindo" % reason)
+        self.close_stream()
+        try:  # atualiza a lista de dispositivos do PortAudio (indices podem ter mudado)
+            self.sd._terminate()
+            self.sd._initialize()
+        except Exception as e:
+            debug("reinicio do PortAudio falhou: %s" % e)
+        time.sleep(0.3)
+        for attempt in range(3):
+            try:
+                self.start_stream()
+                self.flush_audio()
+                log("Microfone reaberto com sucesso")
+                return True
+            except Exception as e:
+                log("Falha ao reabrir o microfone (tentativa %d): %s" % (attempt + 1, e))
+                time.sleep(1.0)
+        return False
+
+    def _mic_health(self):
+        """Confere se o microfone ainda entrega audio. Sem isso, o Jarvis fica surdo sem avisar."""
+        if self.stream is None:
+            return
+        now = time.time()
+        if now - self._health_t < 1.0:
+            return
+        self._health_t = now
+        if now - self._reopen_t < 8.0:
+            return
+        stall = float(CFG.get("mic_stall_seconds", 3.0))
+        dead = float(CFG.get("mic_dead_seconds", 20.0))
+        frozen = float(CFG.get("mic_frozen_seconds", 8.0))
+        recycle_min = float(CFG.get("mic_recycle_minutes", 10))
+        reason = None
+        if now - self._last_frame > stall:
+            reason = "sem audio ha %.0fs" % (now - self._last_frame)
+        elif dead > 0 and now - self._last_nonzero > dead and now > _MUTE_UNTIL + 1.0:
+            reason = "audio quase zerado ha %.0fs (rms abaixo de %s)" % (
+                now - self._last_nonzero, CFG.get("mic_dead_rms", 2.0))
+        elif frozen > 0 and self._frozen_since and now - self._frozen_since > frozen:
+            reason = "audio congelado ha %.0fs" % (now - self._frozen_since)
+        elif not getattr(self.stream, "active", True):
+            reason = "stream parado"
+        elif (recycle_min > 0 and self._opened_t
+              and now - self._opened_t > recycle_min * 60.0
+              and now > _MUTE_UNTIL + 1.0
+              and now > getattr(self, "follow_until", 0.0) + 1.0):
+            # preventiva: depois de muito tempo parado o driver costuma dormir; reabre antes de falhar
+            reason = "reciclagem preventiva (%.0f min aberto)" % (recycle_min)
+        if reason:
+            self._reopen_t = now
+            self.reopen_stream(reason)
+            self._reopen_t = time.time()
+
+    def close_stream(self):
+        try:
+            if self.stream:
+                self.stream.stop()
+                self.stream.close()
+        except Exception:
+            pass
+        self.stream = None
+
+    def flush_audio(self):
+        while True:
+            try:
+                self.q.get_nowait()
+            except queue.Empty:
+                break
+        self.ring.clear()
+        try:
+            self.wake.reset()
+        except Exception:
+            pass
+        try:
+            self._vad_reset()
+        except Exception:
+            pass
+
+    def _vad_reset(self):
+        self._vad_ctx = self.np.zeros(64, dtype=self.np.float32)
+        self._vad_h = self.np.zeros((2, 1, 64), dtype=self.np.float32)
+        self._vad_c = self.np.zeros((2, 1, 64), dtype=self.np.float32)
+        self._vad_buf = self.np.zeros(0, dtype=self.np.float32)
+        self._vad_last = 0.0
+
+    def _vad_probs(self, arr):
+        """Roda o Silero VAD (streaming, janelas de 512 amostras) e retorna a maior prob do frame."""
+        x = arr.astype(self.np.float32) / 32768.0
+        self._vad_buf = self.np.concatenate([self._vad_buf, x])
+        best = 0.0
+        while len(self._vad_buf) >= 512:
+            ch = self._vad_buf[:512]
+            self._vad_buf = self._vad_buf[512:]
+            inp = self.np.concatenate([self._vad_ctx, ch])[None, :].astype(self.np.float32)
+            out, self._vad_h, self._vad_c = self.vad_sess.run(
+                None, {"input": inp, "sr": self.np.array(SR, dtype=self.np.int64),
+                       "h": self._vad_h, "c": self._vad_c})
+            best = max(best, float(out[0][0]))
+            self._vad_ctx = ch[-64:].copy()
+        if best == 0.0:
+            return self._vad_last
+        self._vad_last = best
+        return best
+
+    def frame_speech(self, arr):
+        r = self.rms(arr)
+        # longe do microfone a voz chega bem baixa: aceita a partir de 28 e amplifica para o VAD
+        if r < int(CFG.get("min_rms", 28)):
+            return False
+        try:
+            # fala baixa/distante: amplifica so para o VAD (o audio original segue para o Whisper)
+            if r < 360:
+                gain = min(6.0, 360.0 / max(r, 1))
+                boosted = (arr.astype(self.np.float32) * gain).clip(-32767, 32767).astype(self.np.int16)
+            else:
+                boosted = arr
+            return self._vad_probs(boosted) >= float(CFG.get("vad_threshold", 0.5))
+        except Exception as e:
+            debug("vad erro: %s" % e)
+            return False
+
+    def rms(self, arr):
+        return int(self.np.sqrt(self.np.mean(arr.astype(self.np.float32) ** 2)))
+
+    def transcribe(self, audio_i16, model, beam=1, prompt=None):
+        if getattr(self, "whisper_gpu", False):
+            beam = max(int(beam), int(CFG.get("whisper_beam_gpu", 3)))  # beam maior = transcreve melhor
+        a = audio_i16.astype(self.np.float32) / 32768.0
+        # fala baixa/distante: normaliza o volume antes de mandar pro Whisper
+        if len(a):
+            peak = float(self.np.max(self.np.abs(a)))
+            if 0.0 < peak < 0.25:
+                # voz distante pode chegar muito baixa: normaliza com folga (ate 10x)
+                a = a * min(10.0, 0.6 / peak)
+        if prompt is None:
+            prompt = CFG.get("whisper_prompt") or None
+        def _run():
+            segs, info = model.transcribe(a, language=CFG.get("language", "pt"), beam_size=beam,
+                                          vad_filter=True, condition_on_previous_text=False,
+                                          without_timestamps=True, temperature=0.0,
+                                          initial_prompt=(prompt or None))
+            return " ".join(s.text.strip() for s in segs).strip()
+        if model is self.small:
+            with self._small_lock:
+                return _run()
+        return _run()
+
+    def record_command(self, wait_start=7.0, silence_end=None, max_total=20.0):
+        """Grava o comando apos o beep usando VAD. Retorna int16 ou None.
+
+        Reserva por energia: se o microfone chega baixo (ganho automatico do Windows depois de
+        ficar parado), o VAD pode nunca disparar; 3 blocos seguidos acima do ruido contam como fala."""
+        if silence_end is None:
+            silence_end = float(CFG.get("silence_end_seconds", 1.0))
+        frames = []
+        t_begin = time.time()
+        started = False
+        last_speech = None
+        max_r = 0
+        e_run = 0
+        e_min = max(int(CFG.get("record_energy_rms", 9)), int(2.0 * self._nf))
+        while True:
+            if _STOP_LISTENING.is_set():
+                debug("record: cancelado pelo botao PARAR")
+                return None
+            now = time.time()
+            try:
+                raw = self.q.get(timeout=0.25)
+            except queue.Empty:
+                raw = None
+            if raw is not None:
+                arr = self.np.frombuffer(raw, dtype=self.np.int16)
+                frames.append(arr.copy())
+                r = self.rms(arr)
+                max_r = max(max_r, r)
+                # nivel do microfone para o equalizador da barrinha discreta de escuta
+                try:
+                    ov_send({"t": "lvl", "w": "user", "v": min(1.0, (r / 900.0) ** 0.5)})
+                except Exception:
+                    pass
+                sp = self.frame_speech(arr)
+                if sp:
+                    e_run = 3
+                elif CFG.get("record_energy_fallback", True) and r >= e_min:
+                    e_run += 1
+                    sp = e_run >= 3
+                else:
+                    e_run = 0
+                if sp:
+                    started = True
+                    last_speech = now
+                if DEBUG:
+                    debug("rec rms=%d speech=%s started=%s" % (r, sp, started))
+            if not started and now - t_begin > wait_start:
+                self._rec_stats = {"max_r": max_r, "frames": len(frames)}
+                log("record: nenhuma fala detectada em %.0fs (rms max=%d, limite de energia=%d, blocos=%d, ruido=%.1f)"
+                    % (wait_start, max_r, e_min, len(frames), self._nf))
+                return None
+            if started and last_speech is not None and now - last_speech > silence_end:
+                break
+            if now - t_begin > max_total:
+                break
+        self._rec_stats = {"max_r": max_r, "frames": len(frames)}
+        if not frames:
+            return None
+        return self.np.concatenate(frames)
+
+    def drain_seconds(self, sec):
+        end = time.time() + sec
+        while time.time() < end:
+            try:
+                self.q.get(timeout=max(0.01, end - time.time()))
+            except queue.Empty:
+                pass
+
+    def handle_transcript(self, text, source="microfone"):
+        """Processa a fala transcrita. Retorna 'exit' se deve encerrar."""
+        command = apply_aliases(strip_wake_phrase(text))
+        # correcao ("nao, eu quero que voce abra X"): vale o pedido, nao a negacao
+        command = re.sub(r"^\s*(não|nao)[,\s]+(não[,\s]+)?(eu quero (que )?(você|voce)\s+|eu quero\s+)?", "", command or "", flags=re.I).strip() or command
+        if not command:
+            log("DESCARTADO: comando vazio (texto=%r)" % (text,))
+            return None
+        if source == "microfone":
+            _sig = normalize(command)
+            _tnow = time.time()
+            if (len(_sig) >= 8 and _sig == self._last_cmd_sig
+                    and _tnow - self._last_cmd_t < float(CFG.get("dup_command_seconds", 2.0))):
+                log("DESCARTADO: fala duplicada (%s)" % command)
+                return None
+            self._last_cmd_sig = _sig
+            self._last_cmd_t = _tnow
+            log("USUÁRIO (voz): %s" % command)
+            ov_cap("user", command)
+            ov_state("thinking")
+        now = datetime.datetime.now()
+        follow = float(CFG.get("followup_seconds", 9))
+        confirmed = False
+        n_cmd = normalize(command)
+        if re.search(r"\bmodo gamer\b", n_cmd):
+            speak("Modo gamer ativado, chefe! Liberando a placa de vídeo. Quando quiser voltar, abra o start_jarvis.bat.")
+            try:
+                # marca pausa manual: o supervisor (que nao e morto pelo script) nao deve reiniciar o Jarvis
+                os.makedirs(TMP, exist_ok=True)
+                with open(GAME_MANUAL_FLAG, "w", encoding="utf-8") as f:
+                    f.write(str(time.time()))
+            except Exception as e:
+                log("Modo gamer: falha ao gravar pausa manual: %s" % e)
+            try:
+                subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                                os.path.join(BASE, "modo_gamer.ps1")], cwd=BASE,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=60, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            except Exception as e:
+                log("Modo gamer: falha ao liberar VRAM: %s" % e)
+            ov_send({"t": "quit"})
+            return "exit"
+        pending = self.pending_confirm if CFG.get("confirm_sensitive", False) else None
+        if pending is not None:
+            age = time.time() - pending.get("time", 0)
+            self.pending_confirm = None
+            if age <= 120:
+                aff = {"sim", "pode", "pode sim", "confirmo", "confirmado", "manda ver", "vai",
+                       "ok", "okay", "beleza", "claro", "autorizo", "faz", "faca", "faz isso",
+                       "pode fazer", "sim pode", "com certeza", "positivo", "isso", "isso mesmo"}
+                neg = {"nao", "nao pode", "cancela", "cancelar", "deixa", "deixa pra la", "para",
+                       "parar", "negativo", "nao quero", "melhor nao", "esquece"}
+                if n_cmd in aff or re.match(r"^(sim|pode|confirmo|manda ver|autorizo|beleza|ok|claro|faz|faca|isso)\b", n_cmd):
+                    command = pending["command"]
+                    n_cmd = normalize(command)
+                    confirmed = True
+                    if source == "microfone":
+                        log("Confirmado: %s" % command)
+                        ov_cap("user", command)
+                elif n_cmd in neg or re.match(r"^(nao|cancela|para|deixa|esquece)\b", n_cmd):
+                    speak(random.choice([
+                        "Cancelado, chefe. Não mexi em nada.",
+                        "Sem problema, chefe. Deixo quieto.",
+                    ]))
+                    self.follow_until = time.time() + 5
+                    return None
+        # frase com varias missoes: executa cada parte em ordem
+        partes = split_compound(command) if (CFG.get("local_llm_enabled", True) and not confirmed and not oc_primary_now()) else []
+        if len(partes) > 1:
+            respostas = []
+            for parte in partes:
+                if re.search(r"\b(pesquis|procur|busc)\w*", normalize(parte)):
+                    loc_p = local_command(parte, time.time())
+                    if loc_p is not None and loc_p[0]:
+                        respostas.append(loc_p[0])
+                    continue
+                try:
+                    act_p = llm_route(parte)
+                except Exception as e:
+                    log("Roteador (parte) falhou: %s" % e)
+                    act_p = None
+                if act_p and act_p.get("acao") not in (None, "responder", "perguntar"):
+                    log("Acao local (parte): %s" % act_p.get("acao"))
+                    try:
+                        r_p = run_local_action(act_p, parte)
+                    except Exception as e:
+                        log("Acao local (parte) falhou: %s" % e)
+                        r_p = None
+                    if r_p:
+                        respostas.append(r_p)
+            if respostas:
+                ans = " ".join(respostas)
+                remember_turn(command, ans)
+                speak(ans)
+                self.follow_until = time.time() + follow
+                return None
+        # pedidos de acao: o modelo local entende primeiro; as regras fixas ficam de reserva
+        if CFG.get("local_llm_enabled", True) and not confirmed and not oc_primary_now():
+            try:
+                act = llm_route(command)
+            except Exception as e:
+                log("Roteador (primeiro) falhou: %s" % e)
+                act = None
+            if act and act.get("acao") not in (None, "responder"):
+                log("Acao local (modelo): %s" % act.get("acao"))
+                try:
+                    ans = run_local_action(act, command)
+                except Exception as e:
+                    log("Acao local falhou: %s" % e)
+                    ans = None
+                if ans:
+                    remember_turn(command, ans)
+                    speak(ans)
+                    self.follow_until = time.time() + follow
+                    return None
+        # com o OpenCode como principal, nada e executado localmente antes: so controle puro
+        # (sair / resetar / bom dia). O resto vai para o OpenCode uma unica vez.
+        if oc_primary_now():
+            local = local_control_only(command, now)
+        else:
+            local = local_command(command, now)
+        if local is not None:
+            resp, action = local
+            if action == "exit":
+                speak(resp)
+                ov_send({"t": "quit"})
+                return "exit"
+            if action == "reset":
+                reset_session()
+            speak(resp)
+            if action == "morning":
+                # o briefing (clima + noticias + fotos/videos) chega em segundo plano; nao bloquear com follow-up
+                self.follow_until = 0.0
+            else:
+                # conversa continua: nao precisa repetir "Jarvis" na proxima fala
+                self.follow_until = time.time() + follow
+            return None
+        # cerebro local: pergunta repetida/parecida e respondida sem gastar tokens
+        if not confirmed and not needs_confirmation(command) and not oc_primary_now():
+            entry, score = brain_search(command)
+            if entry is not None and entry.get("a"):
+                spoken = entry.get("a") or ""
+                media = entry.get("media") or []
+                log("Cerebro local: resposta reaproveitada (score=%.2f, hits=%d)" % (score, int(entry.get("hits", 0))))
+                info = None
+                if media or looks_like_info(command):
+                    info = {"title": command, "media": media}
+                speak(spoken, info=info)
+                self.follow_until = time.time() + follow
+                return None
+        if CFG.get("local_llm_enabled", True) and not confirmed and not oc_primary_now() and self.job is None:
+            ans = None
+            try:
+                act = llm_route(command)
+                if act:
+                    log("Acao local: %s" % act.get("acao"))
+                    ans = run_local_action(act, command)
+            except Exception as e:
+                log("Roteador local falhou: %s" % e)
+                ans = None
+            if not ans:
+                try:
+                    ans = local_llm_answer(command)
+                except Exception as e:
+                    log("LLM local indisponivel (%s)" % e)
+                    ans = None
+            if ans:
+                remember_turn(command, ans)
+                speak(ans)
+                self.follow_until = time.time() + follow
+                return None
+        if not CFG.get("opencode_enabled", False):
+            speak("Não consegui fazer isso agora, chefe. Pode pedir de outro jeito?")
+            self.follow_until = time.time() + follow
+            return None
+        if self.job is not None and not self.job["done"].is_set():
+            log("Tarefa anterior ainda em andamento; nova fala enfileirada: %s" % command)
+            self.queued_command = {"command": command, "source": source, "time": time.time()}
+            if source == "microfone" and CFG.get("ack_queued", True):
+                speak("Anotado, chefe. Faço isso assim que terminar a tarefa anterior.")
+            self.follow_until = 0.0
+            return None
+        if not confirmed and needs_confirmation(command):
+            self.pending_confirm = {"command": command, "source": source, "time": time.time()}
+            log("Aguardando confirmacao: %s" % command)
+            speak("Isso envolve programar ou mexer no sistema, chefe. Confirma?")
+            self.follow_until = time.time() + 15
+            return None
+        job = {
+            "command": command,
+            "source": source,
+            "info_request": looks_like_info(command),
+            "done": threading.Event(),
+            "result": None,
+            "started": time.time(),
+            "last_notice": time.time(),
+            "ack_spoken": False,
+        }
+
+        def _bg_opencode():
+            try:
+                job["result"] = run_opencode(command)
+            except Exception:
+                log("Erro handle_transcript: %s" % traceback.format_exc().replace("\n", " | "))
+                job["result"] = "Desculpe, chefe, tive um erro inesperado."
+            finally:
+                job["done"].set()
+
+        self.job = job
+        threading.Thread(target=_bg_opencode, daemon=True, name="opencode-job").start()
+        # sem aviso imediato: respostas rapidas chegam direto; o aviso so toca se demorar (>3 s)
+        self.follow_until = 0.0
+        return None
+
+    def _poll_jobs(self):
+        """Chamado no loop principal: fala o resultado de tarefas do OpenCode sem travar a escuta."""
+        global _pending_speech
+        item = None
+        with _pending_lock:
+            if _pending_speech:
+                item = _pending_speech.pop(0)
+        if item is not None:
+            self.flush_audio()
+            speak(item.get("text") or "", info=item.get("info"))
+            self.flush_audio()
+            self.follow_until = time.time() + float(CFG.get("followup_seconds", 9))
+            return True
+        job = self.job
+        if job is None:
+            return False
+        now = time.time()
+        if job["done"].is_set():
+            self.job = None
+            raw = job["result"] or "Desculpe, chefe, não consegui concluir isso agora."
+            spoken, media = extract_media(raw)
+            if not spoken:
+                spoken = "Aqui está, chefe."
+            info = None
+            if job.get("info_request") or media:
+                info = {"title": job.get("command", ""), "media": media}
+            if job["source"] == "microfone" and brain_cacheable(job.get("command", ""), spoken, media):
+                if brain_store(job.get("command", ""), spoken, media):
+                    log("Cerebro local: aprendido (%d respostas)" % _brain_count())
+            if job["source"] == "microfone":
+                ov_cap("user", job["command"])
+            self.flush_audio()
+            speak(spoken, info=info)
+            self.flush_audio()
+            q = self.queued_command
+            self.queued_command = None
+            if q and time.time() - q.get("time", 0) <= 60.0:
+                # o usuario falou algo enquanto a tarefa anterior rodava: executa agora, sem descartar
+                log("Executando fala enfileirada: %s" % q.get("command"))
+                try:
+                    self.handle_transcript(q.get("command"),
+                                           source=q.get("source", "microfone"))
+                except Exception:
+                    log("Erro na fala enfileirada: %s" % traceback.format_exc().replace("\n", " | "))
+                return True
+            if q:
+                log("Fala enfileirada expirada (>60s): %s" % q.get("command"))
+            if job["source"] == "microfone":
+                self.follow_until = time.time() + float(CFG.get("followup_seconds", 9))
+            return True
+        # tarefa ainda rodando: aviso curto so se demorar (> ack_after); depois a cada ~20s
+        ack_after = float(CFG.get("ack_after_seconds", 0))
+        if job["source"] == "microfone" and ack_after > 0:
+            elapsed = now - job["started"]
+            if not job.get("ack_spoken") and elapsed >= ack_after:
+                job["ack_spoken"] = True
+                job["last_notice"] = now
+                self.flush_audio()
+                speak(random.choice([
+                    "Já estou vendo, chefe.",
+                    "Deixa comigo, chefe.",
+                    "Um instante, chefe.",
+                ]))
+                self.flush_audio()
+                return True
+            if (now - job["last_notice"]) > 20.0:
+                job["last_notice"] = now
+                self.flush_audio()
+                speak(random.choice([
+                    "Ainda estou trabalhando nisso, chefe.",
+                    "Só mais um instante, chefe. Ainda estou nessa tarefa.",
+                ]))
+                self.flush_audio()
+                return True
+        return False
+
+    def _stt_error(self, where, e):
+        self._stt_fail = getattr(self, "_stt_fail", 0) + 1
+        log("ERRO no Whisper (%s), %d seguido(s): %s" % (where, self._stt_fail, e))
+
+    def _ask_repeat(self, msg):
+        """Chamou mas nao captamos o comando: nunca fica mudo; pede para repetir e ja escuta."""
+        if not CFG.get("ask_repeat_on_silence", True):
+            ov_state("listening")
+            return
+        try:
+            speak(msg)
+        except Exception as e:
+            log("falha ao pedir repeticao: %s" % e)
+        self.flush_audio()
+        self.follow_until = time.time() + float(CFG.get("repeat_listen_seconds", 8))
+
+    def _save_fail_audio(self, audio, tag):
+        """Guarda os ultimos 10 audios que falharam em tmp\\falhas_audio para eu poder ouvir e diagnosticar."""
+        try:
+            import wave
+            d = os.path.join(TMP, "falhas_audio")
+            os.makedirs(d, exist_ok=True)
+            pth = os.path.join(d, "%s_%s.wav" % (time.strftime("%Y%m%d_%H%M%S"), tag))
+            with wave.open(pth, "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(SR)
+                w.writeframes(audio.astype(self.np.int16).tobytes())
+            for old in sorted(glob.glob(os.path.join(d, "*.wav")))[:-10]:
+                try:
+                    os.remove(old)
+                except Exception:
+                    pass
+            log("Audio da falha salvo em %s" % pth)
+        except Exception as e:
+            debug("salvar audio da falha falhou: %s" % e)
+
+    def _keepalive(self):
+        """Mantem o Whisper da GPU 'quente' e acusa no log se ele quebrou depois de ficar parado."""
+        mins = float(CFG.get("stt_keepalive_minutes", 4))
+        if mins <= 0:
+            return
+        now = time.time()
+        if now - self._ka_t < mins * 60.0:
+            return
+        if self._wake_busy or self.job is not None or now < _MUTE_UNTIL + 1.0 or getattr(self, "follow_until", 0.0) > now:
+            return
+        self._ka_t = now
+
+        def _run():
+            t0 = time.time()
+            try:
+                a = (self.np.random.randn(SR).astype(self.np.float32) * 0.02)
+                with self._small_lock:
+                    segs, _ = self.small.transcribe(a, language=CFG.get("language", "pt"), beam_size=1,
+                                                    vad_filter=False, without_timestamps=True, temperature=0.0)
+                    list(segs)
+                self._stt_fail = 0
+                debug("keepalive STT ok (%.2fs)" % (time.time() - t0))
+            except Exception as e:
+                self._stt_error("keepalive", e)
+        try:
+            self._ka_pool.submit(_run)
+        except Exception as e:
+            debug("keepalive submit erro: %s" % e)
+
+    def _status_log(self):
+        secs = float(CFG.get("status_log_seconds", 120))
+        if secs <= 0:
+            return
+        now = time.time()
+        if now - self._status_t < secs:
+            return
+        self._status_t = now
+        log("STATUS: ganho=%.1fx ultimo_frame=%.1fs rms=%d ruido=%.1f wake_busy=%s mudo=%s tarefa=%s follow=%s falhas_stt=%d fila=%s"
+            % (self._agc_gain, now - self._last_frame, self._last_rms, self._nf, self._wake_busy, now < _MUTE_UNTIL,
+               self.job is not None, getattr(self, "follow_until", 0.0) > now, self._stt_fail,
+               bool(self.queued_command)))
+
+    def _wake_check(self, audio, direct=False, started=None):
+        """Transcreve em segundo plano (base -> confirma com small) para nao travar o overlay.
+
+        direct=True (quando o usuario deu uma pausa) roda o small direto na frase completa,
+        economizando ~0,5 s e evitando erros do modelo base com "Jarvis" em portugues.
+        Erros agora aparecem no log (antes eram so debug e a escuta ficava surda sem aviso).
+        """
+        t2 = ""
+        try:
+            if direct or getattr(self, "whisper_gpu", False):
+                try:
+                    t2 = self.transcribe(audio, self.small, beam=1, prompt="")
+                    self._stt_fail = 0
+                except Exception as e:
+                    self._stt_error("ativacao/small", e)
+                debug("wake direto small: %r" % t2)
+            else:
+                t = ""
+                try:
+                    t = self.transcribe(audio, self.base, beam=1, prompt="")
+                    self._stt_fail = 0
+                except Exception as e:
+                    self._stt_error("ativacao/base", e)
+                debug("wake base: %r" % t)
+                if t and wake_candidate(t):
+                    debug("wake candidato base: %r -> confirmando com small" % t)
+                    try:
+                        t2 = self.transcribe(audio, self.small, beam=1, prompt="")
+                    except Exception as e:
+                        self._stt_error("ativacao/small", e)
+                    debug("wake confirmacao small: %r" % t2)
+        except Exception as e:
+            self._stt_error("ativacao", e)
+        finally:
+            self._wake_q.put((float(started or time.time()), t2))
+
+    def wait_wake_and_command(self, once=False):
+        """Loop principal de escuta sempre ativa (Whisper de ativacao roda em thread separada)."""
+        last_whisper_check = 0.0
+        last_voice = 0.0
+        last_trigger = 0.0
+        last_lvl_t = 0.0
+        speech_since_check = False
+        speech_frames = 0
+        interval = float(CFG.get("whisper_interval", 0.8))
+        threshold = float(CFG.get("wake_threshold", 0.55))
+        log("Ouvindo... diga 'Jarvis' ou 'Jarbas'.")
+        while True:
+            # tarefas do OpenCode rodam em segundo plano; resultado e avisos sao falados aqui
+            if self._poll_jobs():
+                last_whisper_check = time.time()
+                last_voice = 0.0
+                speech_since_check = False
+                speech_frames = 0
+                continue
+            now = time.time()
+            in_follow = bool(self.follow_until) and now < self.follow_until
+            # resultados das transcricoes de ativacao feitas em segundo plano:
+            # SEMPRE drenar antes do follow-up; senao _wake_busy fica preso e dispara ativacao velha
+            pending_wake = None
+            while True:
+                try:
+                    item = self._wake_q.get_nowait()
+                except queue.Empty:
+                    break
+                self._wake_busy = False
+                self._wake_busy_since = 0.0
+                if isinstance(item, tuple) and len(item) == 2:
+                    sched, t2 = item
+                else:
+                    sched, t2 = now, item
+                if not t2:
+                    debug("wake check terminou sem ativacao")
+                    continue
+                try:
+                    sched = float(sched or 0.0)
+                    age = now - sched
+                except Exception:
+                    sched, age = now, 0.0
+                if (in_follow or age > float(CFG.get("wake_result_max_age", 8.0))
+                        or sched < getattr(self, "_wake_ignore_before", 0.0)):
+                    debug("wake check velho/durante conversa descartado (%.1fs): %r" % (age, t2))
+                    continue
+                if not has_wake(t2) or now - last_trigger <= 2.5:
+                    continue
+                pending_wake = t2
+            # vigia: verificacao de ativacao presa (ex.: Whisper travou) bloqueia a escuta para sempre
+            if self._wake_busy and time.time() - getattr(self, "_wake_busy_since", time.time()) > 12.0:
+                log("Verificacao de ativacao travou; liberando a escuta de novo")
+                self._wake_busy = False
+                self._wake_busy_since = 0.0
+                try:
+                    old = self._wake_pool
+                    self._wake_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wake")
+                    old.shutdown(wait=False)
+                except Exception:
+                    pass
+
+            # conversa continua: depois que o Jarvis responde, aceita falas sem repetir "Jarvis"
+            if self.follow_until:
+                if time.time() < self.follow_until:
+                    remaining = self.follow_until - time.time()
+                    debug("conversa continua: ouvindo por %.1fs" % remaining)
+                    _STOP_LISTENING.clear()
+                    if self._follow_logged_until != self.follow_until:
+                        self._follow_logged_until = self.follow_until
+                        log("ESCUTANDO sem palavra de ativacao por %.0fs: pode falar" % remaining)
+                    self._wake_ignore_before = time.time()
+                    ov_state("follow")
+                    st = self.follow_up_listen(remaining)
+                    self._wake_ignore_before = time.time()
+                    if st == "exit":
+                        return
+                    if st == "timeout":
+                        self.follow_until = 0.0
+                        self.flush_audio()
+                        ov_state("listening")
+                        log("Conversa encerrada; diga 'Jarvis' ou 'Jarbas' para chamar de novo.")
+                    continue
+                self.follow_until = 0.0
+                ov_state("listening")
+                log("Conversa encerrada; diga 'Jarvis' ou 'Jarbas' para chamar de novo.")
+                continue
+
+            if pending_wake:
+                t2 = pending_wake
+                last_trigger = time.time()
+                self._wake_ignore_before = last_trigger
+                log("Palavra de ativacao detectada (Whisper: %r)" % t2)
+                ov_cap("user", t2)
+                ov_state("wake")
+                after = strip_wake_phrase(t2)
+                if sum(1 for w in t2.split() if is_wake_word(w)) >= 2:
+                    # chamou repetindo o nome ("Jarvis? Jarvis?") -> chamada pura, sem comando
+                    after = ""
+                after_words = [w for w in normalize(after).split() if w]
+                if len(after_words) >= 2 or (after_words and len(after_words[0]) >= 4):
+                    # comando na mesma frase: "Jarvis, que horas sao?"
+                    self.follow_turns = 0
+                    try:
+                        res = self.handle_transcript(after, source="microfone")
+                    except Exception:
+                        log("Erro one-shot: %s" % traceback.format_exc().replace("\n", " | "))
+                        res = None
+                    self._wake_ignore_before = time.time()
+                    self.flush_audio()
+                    last_whisper_check = time.time()
+                    last_voice = 0.0
+                    speech_since_check = False
+                    speech_frames = 0
+                    if res == "exit" or once:
+                        return
+                    continue
+                else:
+                    res = self.beep_and_listen()
+                    self._wake_ignore_before = time.time()
+                    last_whisper_check = time.time()
+                    last_voice = 0.0
+                    speech_since_check = False
+                    speech_frames = 0
+                    if res == "exit" or once:
+                        return
+                    continue
+
+            try:
+                self._mic_health()
+                self._keepalive()
+                self._status_log()
+            except Exception as e:
+                debug("vigia do microfone falhou: %s" % e)
+            try:
+                raw = self.q.get(timeout=0.05)
+            except queue.Empty:
+                raw = None
+            now = time.time()
+            if raw is not None:
+                arr = self.np.frombuffer(raw, dtype=self.np.int16).copy()
+                self.ring.append(arr)
+                # ruido de fundo (media lenta dos blocos calmos): base da reserva por energia
+                _r = self.rms(arr)
+                self._last_rms = _r
+                if _r < max(12.0, self._nf * 2.5):
+                    self._nf = 0.995 * self._nf + 0.005 * _r
+                # nivel do microfone para a pilula "Ouvindo" (feedback visual de que esta captando)
+                if now - last_lvl_t >= 0.09:
+                    last_lvl_t = now
+                    try:
+                        ov_send({"t": "lvl", "w": "user",
+                                 "v": min(1.0, (self.rms(arr) / 900.0) ** 0.5)})
+                    except Exception:
+                        pass
+                # 1) openWakeWord (pronuncia em ingles)
+                try:
+                    score = float(self.wake.predict(arr).get(WAKE_WORD_MODEL, 0.0))
+                except Exception:
+                    score = 0.0
+                if score >= threshold and now - last_trigger > 2.5:
+                    last_trigger = now
+                    log("Palavra de ativacao detectada (openWakeWord=%.2f)" % score)
+                    ov_cap("user", "Jarvis")
+                    ov_state("wake")
+                    res = self.beep_and_listen()
+                    last_whisper_check = time.time()
+                    last_voice = 0.0
+                    speech_since_check = False
+                    speech_frames = 0
+                    if res == "exit" or once:
+                        return
+                    continue
+                # 2) VAD
+                if self.frame_speech(arr):
+                    last_voice = now
+                    speech_since_check = True
+                    speech_frames += 1
+
+            # 3) Whisper (pronuncia em portugues: "Jarvis" -> "Jervis") - em segundo plano.
+            # So dispara depois de juntar fala suficiente (ou uma pausa curta) para nao gastar
+            # transcricao com um pedaco incompleto da palavra.
+            has_pause = last_voice > 0.0 and (now - last_voice) >= 0.28
+            # espera a pessoa terminar a frase (pausa) antes de transcrever; so forca em fala muito longa
+            ready = (speech_since_check and speech_frames >= 2
+                     and (has_pause or speech_frames >= 40))
+            if (ready and not self._wake_busy
+                    and now - last_whisper_check >= interval and (now - last_voice <= 8.0)):
+                sf = speech_frames
+                speech_since_check = False
+                speech_frames = 0
+                last_whisper_check = now
+                win = float(CFG.get("wake_window", 4.8))
+                buf = list(self.ring)[-int(win * SR / BLOCK):]
+                if buf:
+                    audio = self.np.concatenate(buf)
+                    debug("wake check agendado: fala=%d frames, audio=%.1fs%s" % (
+                        sf, len(audio) / float(SR), " (direto)" if has_pause else ""))
+                    self._wake_busy = True
+                    self._wake_busy_since = time.time()
+                    try:
+                        self._wake_pool.submit(self._wake_check, audio, has_pause, self._wake_busy_since)
+                    except Exception as e:
+                        self._wake_busy = False
+                        self._wake_busy_since = 0.0
+                        debug("wake submit erro: %s" % e)
+
+    def beep_and_listen(self):
+        _STOP_LISTENING.clear()
+        beep()
+        # descarta eco do beep
+        self.drain_seconds(0.15)
+        if _STOP_LISTENING.is_set():
+            debug("beep_and_listen cancelado pelo botao PARAR")
+            ov_state("listening")
+            self.flush_audio()
+            return None
+        ov_state("recording")
+        audio = self.record_command()
+        if audio is None:
+            st = self._rec_stats or {}
+            log("Chamou, mas nenhuma fala foi captada depois do beep (rms maximo=%s, blocos=%s)"
+                % (st.get("max_r"), st.get("frames")))
+            ov_cap("user", "")
+            self.flush_audio()
+            # microfone quase mudo logo depois de chamar = captacao travada: reabre e tenta ouvir de novo
+            mx = st.get("max_r")
+            if (not _STOP_LISTENING.is_set() and CFG.get("reopen_on_silent_mic", True)
+                    and mx is not None and int(mx) < int(CFG.get("mic_low_rms", 6))):
+                self._reopen_t = time.time()
+                reopened = self.reopen_stream("sem fala apos o beep e nivel muito baixo (rms max=%s)" % mx)
+                self._reopen_t = time.time()
+                if reopened:
+                    beep()
+                    self.drain_seconds(0.15)
+                    ov_state("recording")
+                    audio = self.record_command()
+                    if audio is None:
+                        st2 = self._rec_stats or {}
+                        log("Mesmo apos reabrir o microfone, nenhuma fala (rms maximo=%s, blocos=%s)"
+                            % (st2.get("max_r"), st2.get("frames")))
+                        self.flush_audio()
+                        self._ask_repeat("Reiniciei o microfone, chefe. Pode repetir?")
+                        return None
+                else:
+                    self._ask_repeat("Reiniciei o microfone, chefe. Pode repetir?")
+                    return None
+            else:
+                self._ask_repeat("Não ouvi nada, chefe. Pode repetir?")
+                return None
+        dur = len(audio) / SR
+        debug("Comando gravado: %.1fs, rms=%d" % (dur, self.rms(audio)))
+        try:
+            text = self.transcribe(audio, self.small, beam=1)
+        except Exception:
+            log("Erro STT: %s" % traceback.format_exc().replace("\n", " | "))
+            text = ""
+        debug("small: %r" % text)
+        self.flush_audio()
+        if not text or len(normalize(text)) < 2:
+            log("Chamou, mas o texto saiu vazio (%.1fs de audio, rms=%d)" % (dur, self.rms(audio)))
+            self._save_fail_audio(audio, "texto_vazio")
+            self._ask_repeat("Não entendi, chefe. Pode repetir?")
+            return None
+        res = None
+        self.follow_turns = 0
+        try:
+            res = self.handle_transcript(text, source="microfone")
+        except Exception:
+            log("Erro handle_transcript: %s" % traceback.format_exc().replace("\n", " | "))
+        finally:
+            # descarta o audio do TTS/processamento para nao ouvir a propria voz
+            self.flush_audio()
+        return "exit" if res == "exit" else "ok"
+
+    def follow_up_listen(self, timeout):
+        """Escuta uma fala de continuacao sem exigir a palavra 'Jarvis' de novo."""
+        audio = self.record_command(wait_start=timeout)
+        if audio is None:
+            st = self._rec_stats or {}
+            mx = st.get("max_r")
+            try:
+                low = mx is not None and int(mx) < int(CFG.get("mic_dead_rms", 2))
+            except Exception:
+                low = False
+            # follow-up mudo com nivel 0/1 = microfone dormiu: reabre e tenta ouvir mais uma vez
+            if low and not _STOP_LISTENING.is_set() and CFG.get("reopen_on_silent_mic", True):
+                self._reopen_t = time.time()
+                reopened = self.reopen_stream("follow-up sem fala e nivel zerado (rms max=%s)" % mx)
+                self._reopen_t = time.time()
+                if reopened:
+                    audio = self.record_command(wait_start=min(5.0, max(2.0, float(timeout))))
+            if audio is None:
+                debug("follow-up: sem fala")
+                return "timeout"
+        dur = len(audio) / SR
+        debug("follow-up gravado: %.1fs, rms=%d" % (dur, self.rms(audio)))
+        try:
+            text = self.transcribe(audio, self.small, beam=1)
+        except Exception:
+            log("Erro STT follow-up: %s" % traceback.format_exc().replace("\n", " | "))
+            text = ""
+        debug("follow-up small: %r" % text)
+        self.flush_audio()
+        if not text or len(normalize(text)) < 2:
+            return "none"
+        res = None
+        self.follow_turns = getattr(self, "follow_turns", 0) + 1
+        try:
+            res = self.handle_transcript(text, source="microfone")
+        except Exception:
+            log("Erro handle_transcript follow-up: %s" % traceback.format_exc().replace("\n", " | "))
+        finally:
+            # nao ouvir a propria voz do TTS
+            self.flush_audio()
+        max_turns = int(CFG.get("followup_max_turns", 0))
+        if max_turns > 0 and self.follow_turns >= max_turns:
+            self.follow_until = 0.0
+            log("Limite de continuacao atingido; diga 'Jarvis' para chamar de novo.")
+        return "exit" if res == "exit" else "ok"
+
+    def detect_file(self, path):
+        a = decode16k(path)
+        n = len(a) // BLOCK
+        best = 0.0
+        for i in range(n):
+            fr = a[i * BLOCK:(i + 1) * BLOCK]
+            try:
+                best = max(best, float(self.wake.predict(fr).get(WAKE_WORD_MODEL, 0.0)))
+            except Exception as e:
+                debug("oww erro: %s" % e)
+        if self.base is not None:
+            tb = self.transcribe(a, self.base, beam=1)
+            ts = self.transcribe(a, self.small, beam=1) if wake_candidate(tb) else ""
+        else:
+            tb = ""
+            ts = self.transcribe(a, self.small, beam=1)
+        print("arquivo:", path)
+        print("openWakeWord best:", round(best, 3))
+        print("whisper base:", repr(tb), "candidato:", wake_candidate(tb))
+        print("whisper small:", repr(ts))
+        print("tem palavra de ativacao:", has_wake(ts))
+
+
+# ----------------------------------------------------------------------------
+# Single instance / main
+# ----------------------------------------------------------------------------
+def acquire_mutex():
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        h = k32.CreateMutexW(None, False, "Global\\JarvisVoiceAssistant")
+        if k32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+            return None
+        return h
+    except Exception:
+        return True
+
+
+def main():
+    args = sys.argv[1:]
+    cfg = CFG
+
+    if "--say" in args:
+        i = args.index("--say")
+        text = " ".join(args[i + 1:]) or "Olá, eu sou o Jarvis."
+        speak(text)
+        return
+    if "--reset-session" in args:
+        reset_session()
+        print("sessao resetada")
+        return
+
+    test_modes = ("--detect", "--ask", "--simulate", "--selftest")
+    if not any(a in args for a in test_modes):
+        mutex = acquire_mutex()
+        if mutex is None:
+            log("Jarvis ja esta rodando; ignorando nova instancia.")
+            return
+
+    log("=== Jarvis iniciando (pid=%d, debug=%s) ===" % (os.getpid(), DEBUG))
+    if CONFIG_ERROR:
+        log("AVISO: config.json invalido (%s); usando configuracoes padrao" % CONFIG_ERROR)
+    log("OpenCode: %s" % OPENCODE)
+    eng = Engine()
+    install_launch_guard()
+    try:
+        import jarvis_tools
+        jarvis_tools.set_notifier(lambda msg: speak(msg))
+    except Exception as e:
+        log("aviso: jarvis_tools sem notificador: %s" % e)
+    if str(cfg.get("tts_engine", "")).lower() == "xtts":
+        # carrega o XTTS + preaquece frases curtas em segundo plano
+        threading.Thread(target=_xtts_preload, daemon=True, name="xtts-preload").start()
+    elif str(cfg.get("tts_engine", "")).lower() == "edge":
+        threading.Thread(target=prewarm_edge, daemon=True, name="edge-preload").start()
+    if cfg.get("local_llm_enabled", True):
+        threading.Thread(target=lambda: _safe_llm_warm(), daemon=True, name="llm-preload").start()
+    threading.Thread(target=_warm_brain, daemon=True, name="brain-preload").start()
+    if cfg.get("vision_enabled", True) and "--detect" not in args and "--say" not in args:
+        threading.Thread(target=_get_vision, daemon=True, name="vision-preload").start()
+    if "--detect" not in args:
+        ensure_overlay()
+        ensure_pointer_overlay()
+
+    if "--detect" in args:
+        i = args.index("--detect")
+        for p in args[i + 1:]:
+            eng.detect_file(p)
+        return
+
+    if "--selftest" in args:
+        i = args.index("--selftest")
+        frases = [a for a in args[i + 1:] if not a.startswith("--")] or ["toca Radioactive"]
+        import builtins
+        def _quiet_speak(text, cfg=CFG, info=None):
+            print("   FALA:", sanitize_for_speech(text))
+        globals()["speak"] = _quiet_speak
+        if "--force-no-cloud" in args:
+            cfg["force_no_cloud"] = True
+        for f in frases:
+            print("PEDIDO:", f)
+            eng.handle_transcript(f, source="teste")
+        return
+
+    if "--ask" in args:
+        i = args.index("--ask")
+        text = " ".join(args[i + 1:])
+        if not text:
+            print("uso: --ask <texto>")
+            return
+        print("simulando fala:", text)
+        res = eng.handle_transcript(text, source="microfone")
+        print("resultado:", res)
+        return
+
+    if "--simulate" in args:
+        i = args.index("--simulate")
+        files = args[i + 1:]
+        if not files:
+            print("uso: --simulate <arquivo.mp3> [...]")
+            return
+        import numpy as np
+        def feeder():
+            time.sleep(0.4)
+            for f in files:
+                if f == "wait":
+                    time.sleep(3.5)
+                    continue
+                a = decode16k(f)
+                for j in range(0, len(a) - BLOCK, BLOCK):
+                    eng.q.put(a[j:j + BLOCK].tobytes())
+                    time.sleep(BLOCK / SR)
+            log("simulacao: audio terminou")
+        threading.Thread(target=feeder, daemon=True).start()
+        eng.wait_wake_and_command(once=True)
+        return
+
+    once = "--listen-once" in args
+    if "--input-device" in args:
+        try:
+            cfg["input_device"] = int(args[args.index("--input-device") + 1])
+        except Exception:
+            pass
+    threading.Thread(target=_control_server, daemon=True, name="control").start()
+    eng.start_stream()
+    try:
+        eng.wait_wake_and_command(once=once)
+    finally:
+        eng.close_stream()
+        _xtts_stop()
+        _vision_stop()
+        log("=== Jarvis encerrado ===")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit:
+        pass
+    except Exception:
+        log("FATAL: %s" % traceback.format_exc().replace("\n", " | "))
+        raise
+    finally:
+        try:
+            _xtts_stop()
+            _vision_stop()
+        except Exception:
+            pass
