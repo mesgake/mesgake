@@ -1,4 +1,4 @@
-# Jarvis — assistente de voz para Windows 11 (pt-BR)
+# Jarvis do MesGake — assistente de voz para Windows 11 (pt-BR)
 
 Um assistente pessoal de voz, em português do Brasil, que **ouve o Windows, controla o PC de verdade e conversa** usando modelos de IA locais e o OpenCode como cérebro.
 
