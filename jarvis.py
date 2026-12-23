@@ -74,6 +74,7 @@ DEFAULT_CONFIG = {
     "vad_threshold": 0.5,
     "debug": False,
     "opencode_timeout": 0,
+    "opencode_only_free": True,
     "opencode_screen_skip_prefixes": ["nim/"],
     "opencode_info_prefixes": ["opencode/"],
     "max_chefe_per_speech": 1,
@@ -4032,10 +4033,25 @@ def _mark_oc_quota():
     log("OpenCode sem credito: IA local assume por %d min" % int(mins))
 
 
+def _oc_filter_free(models):
+    """Com opencode_only_free (padrao), usa somente modelos marcados como gratuitos (-free).
+
+    Assim o Jarvis nunca gasta tokens/créditos da conta OpenCode nem chaves pagas:
+    qualquer outro modelo da lista e ignorado e a IA local assume se nao houver free."""
+    if not CFG.get("opencode_only_free", True):
+        return models
+    free = [m for m in models if str(m).strip().lower().endswith("-free")]
+    dropped = [m for m in models if m not in free]
+    if dropped:
+        log("OpenCode: ignorando modelos fora dos planos gratis: %s" % ", ".join(dropped))
+    return free
+
+
 def _oc_order_models(command):
     """Pedidos de informacao/midia vao primeiro aos modelos com visao (OpenCode free);
-    comandos gerais vao primeiro ao NIM (rapido, sem anexar captura de tela)."""
-    models = list(CFG.get("opencode_models") or [CFG.get("opencode_model") or "nim/nvidia/nemotron-3.5-super-vl-120b-a12b"])
+    comandos gerais seguem a ordem normal da lista (somente planos gratis por padrao)."""
+    models = list(CFG.get("opencode_models") or [CFG.get("opencode_model") or "opencode/deepseek-v4.1-flash-free"])
+    models = _oc_filter_free(models)
     if not looks_like_info(command):
         return models
     prefixes = CFG.get("opencode_info_prefixes")
@@ -4085,7 +4101,7 @@ def run_opencode(command, retry=True):
         except Exception as e:
             log("Fallback IA local (acao) falhou: %s" % e)
     try:
-        loc = local_command(command, time.time())
+        loc = local_command(command, datetime.datetime.now())
         if loc is not None and loc[0] and loc[1] not in ("exit", "reset", "morning"):
             log("Fallback local: comando local atendeu")
             return loc[0]
@@ -5010,7 +5026,7 @@ class Engine:
             speak("Isso envolve programar ou mexer no sistema, chefe. Confirma?")
             self.follow_until = time.time() + 15
             return None
-        global _CANCEL_TASK_FLAG
+        global _CANCEL_TASK_FLAG, _oc_cancel_flag
         with _oc_lock:
             _oc_cancel_flag = False
         _CANCEL_TASK_FLAG = False

@@ -99,7 +99,7 @@ O Jarvis chama o OpenCode CLI com o agente `jarvis`. Sem isso, comandos locais a
    ```
 3. Copie `opencode.json` para `%USERPROFILE%\.config\opencode\opencode.json`.
 4. **Edite** o `opencode.json` copiado e troque `SEU_USUARIO` pelo seu usuário do Windows (caminhos do MCP `jarvis_tools`).
-5. (Opcional) Ajuste `opencode_models` no `config.json` com os modelos que você tem. O padrão usa modelos gratuitos do OpenCode (`opencode/*-free`).
+5. (Opcional) Ajuste `opencode_models` no `config.json` com os modelos que você tem. O padrão usa só modelos gratuitos do OpenCode (`opencode/*-free`) e `opencode_only_free: true` bloqueia qualquer modelo pago.
 
 <details>
 <summary>Opcional: usar NVIDIA NIM no OpenCode</summary>

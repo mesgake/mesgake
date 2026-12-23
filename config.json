@@ -34,6 +34,7 @@
     "whisper_cpu_model": "small",
     "session_idle_reset_minutes": 45,
     "opencode_model": "opencode/deepseek-v4.1-flash-free",
+    "opencode_only_free": true,
     "opencode_screen": true,
     "opencode_screen_width": 1280,
     "opencode_screen_skip_prefixes": [],

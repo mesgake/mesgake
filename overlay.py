@@ -138,7 +138,17 @@ class SpeakButton(QWidget):
         self.setToolTip("Interromper a fala ou cancelar a tarefa em andamento")
         self.hover = False
         self.pressed = False
+        self.discreet = False
         self.setFixedSize(124, 30)
+
+    def set_discreet(self, on):
+        """Modo discreto (enquanto pensa): pilula pequena e de baixo contraste."""
+        on = bool(on)
+        if on == self.discreet:
+            return
+        self.discreet = on
+        self.setFixedSize(98, 22) if on else self.setFixedSize(124, 30)
+        self.update()
 
     def enterEvent(self, e):
         self.hover = True
@@ -169,22 +179,26 @@ class SpeakButton(QWidget):
         p = QPainter(self)
         p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
         r = QRectF(0.5, 0.5, self.width() - 1, self.height() - 1)
+        d = self.discreet
         if self.pressed:
             bg = qcolor("#d6f5ff", 248)
         elif self.hover:
             bg = qcolor("#14314f", 245)
         else:
             bg = qcolor("#08101c", 238)
-        p.setPen(QPen(qcolor(LIME, 230 if self.hover else 110), 1.0))
-        p.setBrush(qcolor("#0a1322", 215) if not self.hover else qcolor("#10233a", 235))
-        p.drawRoundedRect(r, 13, 13)
+        p.setPen(QPen(qcolor(LIME, 230 if self.hover else (55 if d else 110)), 1.0))
+        p.setBrush(qcolor("#10233a", 240) if self.hover else
+                   (qcolor("#0a1322", 150) if d else qcolor("#0a1322", 215)))
+        p.drawRoundedRect(r, 10 if d else 13, 10 if d else 13)
         p.setPen(Qt.NoPen)
-        p.setBrush(qcolor(LIME, 235))
-        p.drawRoundedRect(QRectF(13, 9, 9, 9), 2.0, 2.0)
-        f = QFont("Segoe UI", 8)
+        p.setBrush(qcolor(LIME, 235 if not d else 150))
+        ix, iy, isz = (9, 7, 7) if d else (13, 10, 9)
+        p.drawRoundedRect(QRectF(ix, iy, isz, isz), 2.0, 2.0)
+        f = QFont("Segoe UI", 7 if d else 8)
         p.setFont(f)
-        p.setPen(qcolor("#eef6ff", 235 if self.hover else 200))
-        p.drawText(QRectF(28, 0, self.width() - 32, self.height()), Qt.AlignVCenter | Qt.AlignLeft, "Interromper")
+        p.setPen(qcolor("#eef6ff", 235 if self.hover else (135 if d else 200)))
+        tx = 21 if d else 28
+        p.drawText(QRectF(tx, 0, self.width() - tx - 4, self.height()), Qt.AlignVCenter | Qt.AlignLeft, "Interromper")
         p.end()
 
 
@@ -744,6 +758,7 @@ class Overlay(QWidget):
             self.timer.setInterval(interval_ms)
 
         # botao INTERROMPER: aparece clicavel embaixo do painel enquanto o Jarvis fala OU pensa/faz tarefa
+        self.btn_stop.set_discreet(self.state == "thinking")
         if self.state not in ("speaking", "thinking") and self.btn_stop.clicked:
             self.btn_stop.clicked = False
         if self.state in ("speaking", "thinking") and visible and not self.btn_stop.clicked:
@@ -756,9 +771,9 @@ class Overlay(QWidget):
                 gx = int(self.x() + px + pw - self.btn_stop.width())
                 gy = int(self.y() + ph + 8)
             else:
-                # pensando (capsula pequena no topo, sem painel): botao centralizado logo abaixo da capsula
+                # pensando (capsula pequena no topo, sem painel): botao discreto logo abaixo da capsula
                 gx = int(self.x() + (W - self.btn_stop.width()) / 2.0)
-                gy = int(self.y() + 3.0 + 40.0 + 8.0)
+                gy = int(self.y() + 3.0 + 40.0 + 7.0)
             if self.btn_stop.pos().x() != gx or self.btn_stop.pos().y() != gy:
                 self.btn_stop.move(gx, gy)
             if not self.btn_stop.isVisible():
