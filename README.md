@@ -15,7 +15,7 @@ Assistente pessoal de voz em **português do Brasil** que ouve seu microfone, en
 - **Visão da tela**: OCR local em português + SmolVLM para descrever o que está na tela.
 - **Painel flutuante (overlay)**: status, legendas ao vivo, mídia, botão **INTERROMPER** (também visível enquanto pensa/faz tarefa) e indicador de escuta.
 - **Cancelar a qualquer hora**: diga *“cancelar”*, *“cancelar tarefas”*, *“para tudo”*, *“aborta isso”* ou clique em **INTERROMPER** — ele mata a tarefa em andamento e descarta a fila. **Sem limite de tempo**: tarefas grandes só param quando você mandar (`opencode_timeout: 0`).
-- **Chat pelo CMD/terminal**: rode `chat_jarvis.bat` para conversar por texto com o Jarvis já em execução (ou `chat_jarvis.bat "que horas são"` para uma pergunta única); `Ctrl+C` cancela a tarefa em andamento sem fechar o assistente.
+- **Chat pelo CMD/terminal**: rode `chat_jarvis.bat` para conversar por texto com o Jarvis já em execução (ou `chat_jarvis.bat "que horas são"` para uma pergunta única). **A resposta sai só em texto** (sem voz, sem overlay e sem interferir no microfone), mas os pedidos são executados; `Ctrl+C` ou digitar `cancelar` cancela a tarefa em andamento sem fechar o assistente.
 - **Bom dia**: fala clima e notícias, pode tocar música no Spotify.
 - **Modo jogo automático**: detecta jogo, avisa “Modo gamer ativado, chefe!”, pausa o Jarvis e libera VRAM/CPU; volta quando o jogo fecha.
 - **Navegador (CDP)**: controlar vídeo/play/pause/tela cheia e enviar mensagens em WhatsApp/Telegram/Discord Web (com navegador aberto em modo depuração).

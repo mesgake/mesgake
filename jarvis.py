@@ -398,8 +398,31 @@ _CANCEL_TASK_FLAG = False
 _CHAT_DIR = os.path.join(TMP, "chat")
 _CHAT_LOCK = threading.Lock()
 _CHAT_ACTIVE_ID = [None]   # id do pedido do chat CMD em andamento
-_CHAT_SPOKE = [0]          # quantas falas foram capturadas para o chat
+_CHAT_SPOKE = [0]          # quantas respostas foram capturadas para o chat
+_CHAT_SILENT = [0]         # >0 enquanto processa pedido do chat (responde so em texto, sem voz)
 _ENGINE = [None]           # instancia do Engine, para o botao/UDP cancelar tambem a fila
+
+
+def _is_cancel_command(n):
+    """True se o texto normalizado pede para cancelar/interromper a tarefa atual."""
+    return bool(
+        n in ("cancela", "cancelar", "parar", "pare", "aborta", "abortar", "interrompe", "interromper",
+              "cancelar tudo", "cancela tudo", "parar tudo", "para tudo", "aborta tudo", "abortar tudo",
+              "para de pensar", "pare de pensar")
+        or re.search(r"\b(cancela|cancelar|aborta|abortar|interrompe|interromper|para|parar|pare)\b"
+                     r"(?:\s+\w+){0,4}\s*\b(tarefas?|comandos?|trabalhos?|processos?|isso|tudo|opencode|open code|agente|coisas?)\b", n))
+
+
+def _request_is_cancel(path):
+    """Le um pedido do chat CMD sem consumir e diz se e pedido de cancelar."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            text = str(json.load(f).get("text") or "").strip()
+    except Exception:
+        return False
+    if not text:
+        return False
+    return _is_cancel_command(normalize(strip_wake_phrase(text) or text))
 
 
 def _chat_write(cid, lines, done):
@@ -445,6 +468,9 @@ def _chat_finish(cid=None, text=None):
     if not cid:
         return
     with _CHAT_LOCK:
+        # chat que ja saiu (arquivo removido pelo cliente) e que nao esta ativo: nao recria orfao
+        if not os.path.exists(os.path.join(_CHAT_DIR, "res_%s.json" % cid)) and _CHAT_ACTIVE_ID[0] != cid:
+            return
         d = _chat_read(cid)
         lines = [x for x in d.get("lines") or [] if x]
         if text and (not lines or lines[-1] != text):
@@ -457,8 +483,10 @@ def _chat_finish(cid=None, text=None):
 
 def _cancel_current_task(reason="botao"):
     """Cancela fala + tarefa OpenCode em andamento (pedido por voz/botao/chat)."""
-    global _CANCEL_TASK_FLAG
+    global _CANCEL_TASK_FLAG, _MUTE_UNTIL
     _STOP_SPEAKING.set()
+    # libera o microfone na hora: se uma fala longa estava tocando, o mute durava o texto inteiro
+    _MUTE_UNTIL = min(_MUTE_UNTIL, time.time() + 0.12)
     _CANCEL_TASK_FLAG = True
     cancelled = False
     try:
@@ -476,6 +504,8 @@ def _cancel_current_task(reason="botao"):
             _pending_speech.clear()
     except Exception:
         pass
+    # tira o overlay do estado "pensando" na hora (senao o botao/capsula ficam presos)
+    ov_state("listening")
     if cancelled:
         log("Tarefa OpenCode cancelada (%s)" % reason)
     else:
@@ -1420,15 +1450,11 @@ def install_launch_guard():
 
 def _cancel_voice_control(n):
     """Reconhece pedidos de cancelamento/interrupcao por voz e mata a tarefa em andamento."""
-    if (n in ("cancela", "cancelar", "parar", "pare", "aborta", "abortar", "interrompe", "interromper",
-              "cancelar tudo", "cancela tudo", "parar tudo", "para tudo", "aborta tudo", "abortar tudo",
-              "para de pensar", "pare de pensar")
-        or re.search(r"\b(cancela|cancelar|aborta|abortar|interrompe|interromper|para|parar|pare)\b"
-                     r"(?:\s+\w+){0,4}\s*\b(tarefas?|comandos?|trabalhos?|processos?|isso|tudo|opencode|open code|agente|coisas?)\b", n)):
+    if _is_cancel_command(n):
         _cancel_current_task("comando de voz")
         if _ENGINE[0] is not None and _ENGINE[0].job is not None:
             _ENGINE[0].job["done"].set()
-        return ("Tarefas canceladas, chefe. Parei tudo.", None)
+        return ("Tarefas canceladas, chefe.", None)
     return None
 
 
@@ -1859,6 +1885,44 @@ def ensure_beep():
 
 
 _CUE_CACHE = {}
+_BEEP_SOUND = [None]
+
+
+def _get_cue_sound(kind):
+    """Cria (uma vez) e guarda o som curto de feedback para tocar sem atraso."""
+    import pygame, math, struct
+    snd = _CUE_CACHE.get(kind)
+    if snd is not None:
+        return snd
+    sr = 44100
+    if kind == "follow":
+        parts = [(660, 0.05, 6500), (None, 0.04, 0), (880, 0.05, 6500)]
+    else:
+        parts = [(1175, 0.04, 5500)]
+    buf = bytearray()
+    for f, d, a in parts:
+        n = int(sr * d)
+        for i in range(n):
+            env = min(1.0, i / (0.006 * sr), (n - i) / (0.012 * sr)) if f else 0.0
+            buf += struct.pack("<h", int(a * env * math.sin(2 * math.pi * f * i / sr)) if f else 0)
+    snd = pygame.mixer.Sound(buffer=bytes(buf))
+    _CUE_CACHE[kind] = snd
+    return snd
+
+
+def warm_audio():
+    """Inicializa a saida de audio e deixa bip/cues prontos na memoria (evita atraso no 1o bip)."""
+    try:
+        if not _init_pygame():
+            return
+        ensure_beep()
+        if _BEEP_SOUND[0] is None:
+            import pygame
+            _BEEP_SOUND[0] = pygame.mixer.Sound(BEEP_FILE)
+        for _k in ("follow", "oneshot"):
+            _get_cue_sound(_k)
+    except Exception as e:
+        debug("warm_audio falhou: %s" % e)
 
 
 def cue(kind):
@@ -1869,22 +1933,7 @@ def cue(kind):
     try:
         if not CFG.get("cue_sounds", True) or not _init_pygame():
             return
-        import pygame, math, struct
-        snd = _CUE_CACHE.get(kind)
-        if snd is None:
-            sr = 44100
-            if kind == "follow":
-                parts = [(660, 0.05, 6500), (None, 0.04, 0), (880, 0.05, 6500)]
-            else:
-                parts = [(1175, 0.04, 5500)]
-            buf = bytearray()
-            for f, d, a in parts:
-                n = int(sr * d)
-                for i in range(n):
-                    env = min(1.0, i / (0.006 * sr), (n - i) / (0.012 * sr)) if f else 0.0
-                    buf += struct.pack("<h", int(a * env * math.sin(2 * math.pi * f * i / sr)) if f else 0)
-            snd = pygame.mixer.Sound(buffer=bytes(buf))
-            _CUE_CACHE[kind] = snd
+        snd = _get_cue_sound(kind)
         _MUTE_UNTIL = max(_MUTE_UNTIL, time.time() + snd.get_length() + 0.03)
         snd.play()
     except Exception as e:
@@ -1896,18 +1945,23 @@ def beep():
         if not _init_pygame():
             return
         import pygame
-        ensure_beep()
-        snd = pygame.mixer.Sound(BEEP_FILE)
-        if CFG.get("beep_fast", True):
-            # bip curto, sem esperar: voce ja pode falar o nome e a frase em seguida.
-            # O microfone fica mudo so durante o bip (nao grava o proprio bip); o resto do audio e mantido.
-            global _MUTE_UNTIL
-            ms = int(CFG.get("beep_ms", 70))
+        global _MUTE_UNTIL
+        snd = _BEEP_SOUND[0]
+        if snd is None:
+            ensure_beep()
+            snd = pygame.mixer.Sound(BEEP_FILE)
+            _BEEP_SOUND[0] = snd
+        hold = float(CFG.get("beep_hold_seconds", 0.18))
+        ms = int(CFG.get("beep_ms", 70))
+        if CFG.get("beep_fast", False):
+            # modo rapido opcional: chama o olho e segue (mantido so se o config pedir)
             _MUTE_UNTIL = max(_MUTE_UNTIL, time.time() + ms / 1000.0 + 0.03)
             snd.play(maxtime=ms, fade_ms=8)
             return
+        # padrao confiavel: toca o bip inteiro e espera ele sair antes de gravar o comando
+        _MUTE_UNTIL = max(_MUTE_UNTIL, time.time() + max(hold, ms / 1000.0) + 0.03)
         snd.play()
-        time.sleep(0.18)
+        time.sleep(hold)
     except Exception as e:
         debug("beep falhou: %s" % e)
 
@@ -2002,7 +2056,7 @@ def play_media(path, with_levels=True, captions=None, prog_base=0.0, prog_span=1
                     ov_cap_live(cap_parts[ci], cap_full, round(frac, 3))
             time.sleep(0.035)
         if interrupted:
-            _MUTE_UNTIL = max(_MUTE_UNTIL, time.time() + 0.12)
+            _MUTE_UNTIL = time.time() + 0.12
             try:
                 pygame.mixer.music.unload()
             except Exception:
@@ -2842,6 +2896,8 @@ def prewarm_tts():
         "Pronto, chefe.",
         "Já estou vendo, chefe.",
         "Deixa comigo, chefe.",
+        "Tarefas canceladas, chefe.",
+        "Tarefa cancelada, chefe.",
         GAME_ANNOUNCE_TEXT,
     ]
     import soundfile as sf
@@ -2884,6 +2940,8 @@ PREWARM_PHRASES = [
     "Já estou abrindo, chefe.",
     "Deixa comigo, chefe.",
     "Cancelado, chefe.",
+    "Tarefas canceladas, chefe.",
+    "Tarefa cancelada, chefe.",
     "Modo gamer ativado, chefe!",
 ]
 
@@ -3427,6 +3485,13 @@ _SPEAK_LOCK = threading.RLock()
 def speak(text, cfg=CFG, info=None):
     """Uma fala por vez. Antes, um aviso (timer, tarefa pronta, fila) podia tocar por cima da fala
     em andamento: o pygame so tem um canal de musica, entao a fala anterior era cortada no meio."""
+    # Chat CMD: responde SOMENTE em texto (nao sintetiza, nao toca voz, nao abre overlay)
+    if _CHAT_SILENT[0] > 0 and _CHAT_ACTIVE_ID[0]:
+        txt = str(text or "").strip()
+        if txt and normalize(txt):
+            log("JARVIS (chat): %s" % txt)
+            _chat_append(txt)
+        return
     t0 = time.time()
     # O pygame usa um unico canal de musica. Nunca ultrapasse o lock:
     # isso sobrepoe duas falas e corta o audio que ja estava tocando.
@@ -3448,7 +3513,6 @@ def _speak_impl(text, cfg=CFG, info=None):
     if not clean or not normalize(clean):
         return
     log("JARVIS: %s" % clean)
-    _chat_append(clean)
     _tts_counter += 1
     ok = False
     ov_started = [False]
@@ -4984,6 +5048,11 @@ class Engine:
             paths = sorted(glob.glob(os.path.join(_CHAT_DIR, "req_*.json")))
         except Exception:
             return False
+        if self.job is not None:
+            # tarefa em andamento: atende na hora so pedido de cancelar (os outros esperam terminar)
+            paths = [p for p in paths if _request_is_cancel(p)]
+            if not paths:
+                return False
         for path in paths:
             cid = os.path.basename(path)[4:-5]
             try:
@@ -5000,23 +5069,39 @@ class Engine:
                 _chat_finish(cid, "Não ouvi nada no chat, chefe.")
                 return True
             if _CHAT_ACTIVE_ID[0] is not None and _CHAT_ACTIVE_ID[0] != cid:
-                _chat_finish()
+                old = _CHAT_ACTIVE_ID[0]
+                j = self.job
+                if j is not None and j.get("chat_id") == old:
+                    # o chat anterior e o dono da tarefa que vai ser cancelada: avisa e encerra ele
+                    _chat_finish(old, "Tarefa cancelada, chefe.")
+                else:
+                    _chat_finish()
             with _CHAT_LOCK:
                 _CHAT_ACTIVE_ID[0] = cid
                 _CHAT_SPOKE[0] = 0
             log("Chat CMD: %s" % text[:200])
+            prev_job = self.job
+            pending_job = False
+            _CHAT_SILENT[0] += 1
             try:
                 res = self.handle_transcript(text, source="cmd")
+                job = self.job
+                if job is not None and job is not prev_job:
+                    # tarefa do OpenCode criada por este pedido do chat: resposta so em texto
+                    job["chat_id"] = cid
+                    pending_job = True
+                elif isinstance(res, tuple) and res[0] and _CHAT_SPOKE[0] == 0:
+                    speak(res[0])
             except Exception as e:
                 log("Erro no chat CMD: %s" % e)
                 _chat_finish(cid, "Desculpe, chefe, tive um erro inesperado no chat.")
                 return True
-            job = self.job
-            if job is not None and not job["done"].is_set():
-                job["chat_id"] = cid
+            finally:
+                _CHAT_SILENT[0] = max(0, _CHAT_SILENT[0] - 1)
+                # o chat nao deixa o microfone em modo de conversa continua
+                self.follow_until = 0.0
+            if pending_job:
                 return True  # a resposta sai quando a tarefa terminar
-            if isinstance(res, tuple) and res[0] and _CHAT_SPOKE[0] == 0:
-                speak(res[0])
             _chat_finish(cid)
             return True
         return False
@@ -5061,11 +5146,19 @@ class Engine:
                     log("Cerebro local: aprendido (%d respostas)" % _brain_count())
             if job["source"] == "microfone":
                 ov_cap("user", job["command"])
-            self.flush_audio()
-            speak(spoken, info=info)
-            self.flush_audio()
-            if job.get("chat_id"):
-                _chat_finish(job["chat_id"])
+            chat_id = job.get("chat_id")
+            if chat_id:
+                # pedido do chat CMD: devolve so o texto (sem voz, sem overlay, sem mexer no audio do mic)
+                _CHAT_SILENT[0] += 1
+                try:
+                    speak(spoken, info=info)
+                finally:
+                    _CHAT_SILENT[0] = max(0, _CHAT_SILENT[0] - 1)
+                _chat_finish(chat_id)
+            else:
+                self.flush_audio()
+                speak(spoken, info=info)
+                self.flush_audio()
             q = self.queued_command
             self.queued_command = None
             if q and time.time() - q.get("time", 0) <= 60.0:
@@ -5436,10 +5529,11 @@ class Engine:
 
     def beep_and_listen(self):
         _STOP_LISTENING.clear()
+        # descarta o audio antigo (inclusive o "Jarvis" que disparou a ativacao) antes do bip
+        self.flush_audio()
         beep()
-        # descarta eco do beep (no modo rapido nada e descartado: a fala logo apos o nome e mantida)
-        if not CFG.get("beep_fast", True):
-            self.drain_seconds(0.15)
+        # espera o eco do bip sair do ar antes de gravar (evita gravar o proprio bip ou audio velho)
+        self.drain_seconds(0.15)
         if _STOP_LISTENING.is_set():
             debug("beep_and_listen cancelado pelo botao PARAR")
             ov_state("listening")
@@ -5461,6 +5555,7 @@ class Engine:
                 reopened = self.reopen_stream("sem fala apos o beep e nivel muito baixo (rms max=%s)" % mx)
                 self._reopen_t = time.time()
                 if reopened:
+                    self.flush_audio()
                     beep()
                     self.drain_seconds(0.15)
                     ov_state("recording")
@@ -5643,6 +5738,7 @@ def main():
     if CONFIG_ERROR:
         log("AVISO: config.json invalido (%s); usando configuracoes padrao" % CONFIG_ERROR)
     log("OpenCode: %s" % OPENCODE)
+    warm_audio()
     eng = Engine()
     _ENGINE[0] = eng
     install_launch_guard()

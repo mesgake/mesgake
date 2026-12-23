@@ -747,12 +747,18 @@ class Overlay(QWidget):
         if self.state not in ("speaking", "thinking") and self.btn_stop.clicked:
             self.btn_stop.clicked = False
         if self.state in ("speaking", "thinking") and visible and not self.btn_stop.clicked:
-            m = ease_in_out(self.mode_anim)
-            px = lerp(CARD_RECT[0], EXP_RECT[0], m)
-            pw = lerp(CARD_RECT[2], EXP_RECT[2], m)
-            ph = lerp(CARD_RECT[3], EXP_RECT[3], m)
-            gx = int(self.x() + px + pw - self.btn_stop.width())
-            gy = int(self.y() + ph + 8)
+            if self.anim > 0.001:
+                # painel compacto/expandido visivel: botao logo abaixo dele
+                m = ease_in_out(self.mode_anim)
+                px = lerp(CARD_RECT[0], EXP_RECT[0], m)
+                pw = lerp(CARD_RECT[2], EXP_RECT[2], m)
+                ph = lerp(CARD_RECT[3], EXP_RECT[3], m)
+                gx = int(self.x() + px + pw - self.btn_stop.width())
+                gy = int(self.y() + ph + 8)
+            else:
+                # pensando (capsula pequena no topo, sem painel): botao centralizado logo abaixo da capsula
+                gx = int(self.x() + (W - self.btn_stop.width()) / 2.0)
+                gy = int(self.y() + 3.0 + 40.0 + 8.0)
             if self.btn_stop.pos().x() != gx or self.btn_stop.pos().y() != gy:
                 self.btn_stop.move(gx, gy)
             if not self.btn_stop.isVisible():
