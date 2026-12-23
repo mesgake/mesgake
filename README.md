@@ -284,3 +284,12 @@ Quero voz: [xtts/canora/kokoro/edge/sapi]
 Tenho GPU NVIDIA? [sim/não]
 Quero configurar OpenCode agora? [sim/não]
 ```
+
+## Mídia: gerar fotos/vídeos e editar vídeos
+
+Ferramentas opcionais do `jarvis_tools` (o agente do OpenCode as usa automaticamente quando você pedir):
+
+- **`generate_image`** — gera foto/imagem grátis e sem chave (Pollinations Classic). Salva em `Pictures\Geradas`; o agente devolve `[[MIDIA: caminho | título]]` para o painel mostrar a imagem.
+- **`generate_video`** — gera vídeo curto com IA grátis (LTX-Video Distilled no Hugging Face Space `Lightricks/ltx-video-distilled`, via `gradio_client`, sem chave; 1 a 8 s, padrão 2 s; ~10-120 s; cota anônima diária). Salva em `Videos\Gerados`.
+- **`edit_video`** — edita vídeos localmente com FFmpeg: remove silêncio, reenquadra em 9:16/16:9/1:1/4:5 etc., ajusta resolução (1080p/720p/480p) e FPS, legendas automáticas (Whisper local) ou SRT, trilha sonora, zoom dinâmico e cortes de início/fim. Nunca sobrescreve o original; salva em `Videos\Editados\<nome>_EDITADO.mp4`.
+- **Para funcionar:** instale o `gradio_client` (`pip install -r requirements.txt`) e tenha o **FFmpeg** disponível — coloque `ffmpeg.exe` e `ffprobe.exe` em `tools\ffmpeg\bin\` na pasta do Jarvis (veja https://www.gyan.dev/ffmpeg/builds/ , build essentials) ou instale no PATH (`winget install Gyan.FFmpeg`). Sem FFmpeg, `edit_video` avisa; imagem e vídeo continuam funcionando.

@@ -23,6 +23,7 @@ from . import _pc as _pc_mod  # noqa: E402,F401
 from . import _screen as _screen_mod  # noqa: E402,F401
 from . import _spotify as _spotify_mod  # noqa: E402,F401
 from . import _personal as _personal_mod  # noqa: E402,F401
+from . import _media as _media_mod  # noqa: E402,F401
 from ._personal import set_notifier  # noqa: E402,F401
 from . import _stubs as _stubs_mod  # noqa: E402,F401
 

@@ -4461,7 +4461,7 @@ def _run_opencode_model(command, model, retry=True):
     st = load_state()
     today = datetime.date.today().isoformat()
     bucket = _oc_session_bucket(model)
-    cmd = [OPENCODE, "run", "--auto", "--agent", "jarvis", "--format", "json", "--title", "Jarvis (voz)"]
+    cmd = [OPENCODE, "run", "--standalone", "--auto", "--agent", "jarvis", "--format", "json", "--title", "Jarvis (voz)"]
     if model:
         cmd += ["--model", model]
     idle_reset = float(CFG.get("session_idle_reset_minutes", 45)) * 60.0

@@ -1,0 +1,594 @@
+# -*- coding: utf-8 -*-
+"""Gerar imagens (Pollinations free), gerar videos (LTX-Video no HF Space gratis) e editar videos (FFmpeg local)."""
+import datetime
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+import unicodedata
+import urllib.parse
+
+from ._util import ok, fail, register
+
+try:
+    import requests
+except Exception:  # pragma: no cover
+    requests = None
+
+_HOME = os.path.expanduser("~")
+_PKG_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_FFMPEG = os.path.join(_PKG_DIR, "tools", "ffmpeg", "bin", "ffmpeg.exe")
+_FFPROBE = os.path.join(_PKG_DIR, "tools", "ffmpeg", "bin", "ffprobe.exe")
+_MODELS = os.path.join(_PKG_DIR, "models")
+_TMP = os.path.join(_PKG_DIR, "tmp")
+
+IMG_DIR = os.path.join(_HOME, "Pictures", "Geradas")
+VID_DIR = os.path.join(_HOME, "Videos", "Gerados")
+EDIT_DIR = os.path.join(_HOME, "Videos", "Editados")
+_ALLOWED_VIDEO_EXT = (".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".ts", ".flv", ".wmv")
+_ALLOWED_AUDIO_EXT = (".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac", ".opus")
+
+
+def _now_tag():
+    return datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+
+
+def _slug(text, limit=40):
+    s = unicodedata.normalize("NFKD", str(text or ""))
+    s = "".join(c for c in s if not unicodedata.combining(c)).lower()
+    s = re.sub(r"[^a-z0-9]+", "_", s).strip("_")
+    return (s[:limit].strip("_") or "midia")
+
+
+def _unique_path(folder, stem, ext):
+    os.makedirs(folder, exist_ok=True)
+    base = os.path.join(folder, stem + ext)
+    if not os.path.exists(base):
+        return base
+    for i in range(2, 1000):
+        p = os.path.join(folder, "%s_%d%s" % (stem, i, ext))
+        if not os.path.exists(p):
+            return p
+    return os.path.join(folder, "%s_%d%s" % (stem, int(time.time()), ext))
+
+
+def _ffmpeg_bin():
+    if os.path.exists(_FFMPEG):
+        return _FFMPEG
+    return shutil.which("ffmpeg")
+
+
+def _ffprobe_bin():
+    if os.path.exists(_FFPROBE):
+        return _FFPROBE
+    return shutil.which("ffprobe")
+
+
+# ---------------------------------------------------------------------------
+# Gerar IMAGENS (Pollinations - gratuito, sem chave; 1 modelo publico "sana")
+# ---------------------------------------------------------------------------
+@register("generate_image", {
+    "type": "object",
+    "properties": {
+        "prompt": {"type": "string", "description": "Descricao detalhada da imagem em portugues ou ingles."},
+        "width": {"type": "integer", "minimum": 128, "maximum": 2048, "description": "Largura final em pixels (padrao 1024)."},
+        "height": {"type": "integer", "minimum": 128, "maximum": 2048, "description": "Altura final em pixels (padrao 1024)."},
+        "seed": {"type": "integer", "description": "Opcional: semente para variar/repetir a imagem."},
+        "filename": {"type": "string", "description": "Opcional: nome do arquivo (sem pasta)."},
+    },
+    "required": ["prompt"],
+}, "Gera uma imagem/foto a partir de um texto (IA gratuíta Pollinations, sem chave) e salva em Pictures\\Geradas (na pasta do usuario). "
+   "Para mostrar a imagem no painel do Jarvis, inclua no final da resposta: [[MIDIA: caminho_do_arquivo | titulo curto]].")
+def generate_image(prompt, width=1024, height=1024, seed=None, filename=None):
+    prompt = str(prompt or "").strip()
+    if not prompt:
+        return fail("Descreva a imagem que voce quer gerar.")
+    if requests is None:
+        return fail("Biblioteca requests indisponivel.")
+    try:
+        width = int(width or 1024)
+        height = int(height or 1024)
+    except Exception:
+        width, height = 1024, 1024
+    width = max(128, min(2048, width))
+    height = max(128, min(2048, height))
+    # Pollinations Classic grátis entrega ate 768x768; pedimos o encaixe e ampliamos localmente se preciso
+    req_w, req_h = width, height
+    if req_w > 768 or req_h > 768:
+        scale = min(1.0, 768.0 / float(max(req_w, req_h)))
+        req_w = max(128, int(req_w * scale))
+        req_h = max(128, int(req_h * scale))
+    params = {"width": req_w, "height": req_h, "nologo": "true"}
+    if seed is not None:
+        try:
+            params["seed"] = int(seed)
+        except Exception:
+            pass
+    url = "https://image.pollinations.ai/prompt/" + urllib.parse.quote(prompt, safe="")
+    data = None
+    last_err = ""
+    for attempt in range(3):
+        try:
+            r = requests.get(url, params=params, timeout=90,
+                             headers={"User-Agent": "Mozilla/5.0 JarvisMedia/1.0"})
+            if r.status_code == 200 and r.content and len(r.content) > 1000:
+                data = r.content
+                break
+            last_err = "HTTP %s" % r.status_code
+            if r.status_code in (429, 500, 502, 503, 504):
+                time.sleep(8 + attempt * 10)
+                continue
+            break
+        except Exception as e:
+            last_err = str(e)
+            time.sleep(5 + attempt * 5)
+    if not data:
+        return fail("Nao consegui gerar a imagem agora (%s). Tente de novo em instantes." % (last_err or "sem resposta"))
+    try:
+        import io
+        from PIL import Image
+        im = Image.open(io.BytesIO(data)).convert("RGB")
+        if im.size != (width, height):
+            im = im.resize((width, height), Image.LANCZOS)
+        stem = (_slug(filename[:-4] if filename and filename.lower().endswith((".jpg", ".jpeg", ".png")) else filename)
+                if filename else _slug(prompt))
+        ext = ".png" if (filename or "").lower().endswith(".png") else ".jpg"
+        path = _unique_path(IMG_DIR, "%s_%s" % (stem, _now_tag()), ext)
+        im.save(path, "PNG" if ext == ".png" else "JPEG", quality=92)
+    except Exception as e:
+        return fail("Imagem recebida mas nao consegui salvar: %s" % e)
+    return ok("Imagem gerada e salva em %s" % path,
+              {"path": path, "width": width, "height": height, "prompt": prompt,
+               "provider": "pollinations (gratuito, sem chave)"})
+
+
+# ---------------------------------------------------------------------------
+# Gerar VIDEOS (LTX-Video Distilled no HF Space publico/gratuito, via gradio_client)
+# ---------------------------------------------------------------------------
+@register("generate_video", {
+    "type": "object",
+    "properties": {
+        "prompt": {"type": "string", "description": "Descricao do video (em ingles costuma funcionar melhor)."},
+        "duration": {"type": "number", "minimum": 1, "maximum": 8, "description": "Duracao em segundos (padrao 2)."},
+        "width": {"type": "integer", "minimum": 256, "maximum": 1280, "description": "Largura (padrao 704; multiplo de 32)."},
+        "height": {"type": "integer", "minimum": 256, "maximum": 1280, "description": "Altura (padrao 512; multiplo de 32)."},
+        "seed": {"type": "integer", "description": "Semente opcional (padrao aleatoria)."},
+        "negative_prompt": {"type": "string", "description": "Opcional: o que evitar."},
+        "filename": {"type": "string", "description": "Opcional: nome do arquivo."},
+    },
+    "required": ["prompt"],
+}, "Gera um video curto com IA (LTX-Video no Hugging Face Space gratuito, sem chave; leva ~30-120 s e tem cota anonima diaria) "
+   "e salva em Videos\\Gerados (na pasta do usuario). Para mostrar no painel, inclua [[MIDIA: caminho_do_arquivo | titulo curto]].")
+def generate_video(prompt, duration=2, width=704, height=512, seed=None, negative_prompt=None, filename=None):
+    prompt = str(prompt or "").strip()
+    if not prompt:
+        return fail("Descreva o video que voce quer gerar.")
+    try:
+        from gradio_client import Client
+    except Exception as e:
+        return fail("gradio_client indisponivel para gerar video: %s" % e)
+    try:
+        duration = max(1.0, min(8.0, float(duration or 2)))
+    except Exception:
+        duration = 2.0
+    try:
+        w = int(width or 704)
+        h = int(height or 512)
+    except Exception:
+        w, h = 704, 512
+    w = max(256, min(1280, int(round(w / 32.0)) * 32))
+    h = max(256, min(1280, int(round(h / 32.0)) * 32))
+    neg = str(negative_prompt or "worst quality, inconsistent motion, blurry, jittery, distorted")
+    token = os.environ.get("HF_TOKEN") or None
+    last_err = ""
+    for attempt in range(2):
+        try:
+            client = Client("Lightricks/ltx-video-distilled", token=token)
+            kwargs = dict(
+                prompt=prompt, negative_prompt=neg,
+                input_image_filepath=None, input_video_filepath=None,
+                height_ui=float(h), width_ui=float(w), mode="text-to-video",
+                duration_ui=float(duration), ui_frames_to_use=9,
+                seed_ui=int(seed) if seed is not None else 42,
+                randomize_seed=(seed is None),
+                ui_guidance_scale=1.0, improve_texture_flag=True,
+                api_name="/text_to_video",
+            )
+            res = client.predict(**kwargs)
+            vid = res[0] if isinstance(res, (tuple, list)) and res else res
+            if isinstance(vid, dict):
+                vid = vid.get("video") or vid.get("path")
+            if not vid or not os.path.exists(str(vid)):
+                last_err = "o Space nao devolveu arquivo de video"
+                continue
+            stem = _slug(filename[:-4] if filename and filename.lower().endswith(".mp4") else (filename or prompt))
+            out = _unique_path(VID_DIR, "%s_%s" % (stem, _now_tag()), ".mp4")
+            shutil.copyfile(str(vid), out)
+            return ok("Video gerado e salvo em %s" % out,
+                      {"path": out, "duration": duration, "width": w, "height": h, "prompt": prompt,
+                       "provider": "LTX-Video Distilled (HF Space gratuito)"})
+        except Exception as e:
+            last_err = str(e)
+            # cota anonima do ZeroGPU ou fila cheia: avisa com honestidade
+            if "quota" in last_err.lower() or "exceeded" in last_err.lower():
+                break
+            if attempt == 0:
+                time.sleep(6)
+    if "quota" in (last_err or "").lower() or "exceeded" in (last_err or "").lower():
+        return fail("A cota gratuita de GPU do Hugging Face para hoje acabou (ou esta na fila cheia). "
+                    "Tente mais tarde ou use generate_image + edit_video para montar um video com as fotos.")
+    return fail("Nao consegui gerar o video agora (%s)." % (last_err or "sem resposta"))
+
+
+# ---------------------------------------------------------------------------
+# Editar VIDEOS (FFmpeg local + auto-editor + Whisper local para legendas)
+# ---------------------------------------------------------------------------
+def _run(args, cwd=None, timeout=1800):
+    try:
+        r = subprocess.run(args, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=timeout, stdin=subprocess.DEVNULL,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return r.returncode, (r.stdout or ""), (r.stderr or "")
+    except subprocess.TimeoutExpired:
+        return -9, "", "tempo esgotado"
+    except Exception as e:
+        return -1, "", str(e)
+
+
+def _probe(path):
+    """Retorna dict com streams/duracao via ffprobe (ou None)."""
+    fp = _ffprobe_bin()
+    if not fp:
+        return None
+    code, out, err = _run([fp, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path], timeout=60)
+    if code != 0:
+        return None
+    try:
+        return json.loads(out)
+    except Exception:
+        return None
+
+
+def _detect_silences(path, noise_db=-35.0, min_dur=0.5):
+    ff = _ffmpeg_bin()
+    code, out, err = _run([ff, "-hide_banner", "-nostats", "-i", path, "-af",
+                           "silencedetect=noise=%sdB:d=%s" % (noise_db, min_dur), "-f", "null", "-"], timeout=600)
+    text = err or out
+    starts = [float(m) for m in re.findall(r"silence_start:\s*([0-9.]+)", text)]
+    ends = [float(m) for m in re.findall(r"silence_end:\s*([0-9.]+)", text)]
+    return list(zip(starts, ends))
+
+
+def _fmt_time_srt(sec):
+    sec = max(0.0, float(sec))
+    h = int(sec // 3600)
+    m = int((sec % 3600) // 60)
+    s = int(sec % 60)
+    ms = int(round((sec - int(sec)) * 1000))
+    if ms >= 1000:
+        s += 1
+        ms -= 1000
+    return "%02d:%02d:%02d,%03d" % (h, m, s, ms)
+
+
+def _write_srt(segments, path):
+    def ts(x):
+        return _fmt_time_srt(x)
+    lines = []
+    idx = 1
+    for start, end, text in segments:
+        t = re.sub(r"\s+", " ", str(text or "")).strip()
+        if not t:
+            continue
+        lines.append(str(idx))
+        lines.append("%s --> %s" % (ts(start), ts(end)))
+        lines.append(t)
+        lines.append("")
+        idx += 1
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    return idx > 1
+
+
+def _auto_subtitles(video_path, srt_path, lang="pt"):
+    try:
+        from faster_whisper import WhisperModel
+    except Exception as e:
+        return False, "faster_whisper indisponivel: %s" % e
+    try:
+        model = WhisperModel("small", device="cpu", compute_type="int8", download_root=_MODELS,
+                             cpu_threads=4, num_workers=1, local_files_only=True)
+    except Exception:
+        try:
+            model = WhisperModel("small", device="cpu", compute_type="int8", download_root=_MODELS,
+                                 cpu_threads=4, num_workers=1)
+        except Exception as e:
+            return False, "modelo do Whisper indisponivel: %s" % e
+    try:
+        segs, info = model.transcribe(video_path, language=lang, beam_size=3, vad_filter=True,
+                                      condition_on_previous_text=False, word_timestamps=False)
+        segments = []
+        for s in segs:
+            txt = (s.text or "").strip()
+            if txt:
+                segments.append((float(s.start), float(s.end), txt))
+        if not segments:
+            return False, "nenhuma fala detectada para legendar"
+        _write_srt(segments, srt_path)
+        return True, None
+    except Exception as e:
+        return False, "falha ao transcrever: %s" % e
+
+
+@register("edit_video", {
+    "type": "object",
+    "properties": {
+        "input_path": {"type": "string", "description": "Caminho do video original (nao e alterado nem sobrescrito)."},
+        "output_path": {"type": "string", "description": "Opcional: caminho do video editado. Padrao: Videos\\Editados (na pasta do usuario)\\<nome>_EDITADO.mp4."},
+        "remove_silence": {"type": "boolean", "description": "Cortar pausas/silencio (padrao: false)."},
+        "silence_db": {"type": "number", "description": "Limiar de silencio em dB negativos (padrao -35)."},
+        "silence_min_seconds": {"type": "number", "description": "Duracao minima do silencio para cortar, em s (padrao 0.5)."},
+        "silence_margin_seconds": {"type": "number", "description": "Margem mantida ao redor da fala, em s (padrao 0.2)."},
+        "aspect": {"type": "string", "description": "Proporcao: original, 9:16, 16:9, 1:1, 4:5, 3:4, 4:3."},
+        "resolution": {"type": "string", "description": "original, 1080p, 720p, 480p (padrao original)."},
+        "fps": {"type": "integer", "description": "FPS de saida (padrao 30)."},
+        "zoom_jump_cuts": {"type": "boolean", "description": "Efeito de zoom dinamico (jump cuts) pulsando ~5% a cada 2 s."},
+        "subtitles": {"type": "string", "description": "'auto' para transcrever e queimar legendas, 'none' (padrao) ou caminho de um arquivo .srt."},
+        "music": {"type": "string", "description": "Opcional: caminho de um audio para trilha sonora."},
+        "music_volume_db": {"type": "number", "description": "Volume da trilha em relacao a fala (padrao -25 dB)."},
+        "trim_start": {"type": "number", "description": "Opcional: cortar do inicio (segundos)."},
+        "trim_end": {"type": "number", "description": "Opcional: cortar apos esse tempo (segundos)."},
+    },
+    "required": ["input_path"],
+}, "Edita um video local com FFmpeg (sem abrir editor): corta silencio, reenquadra para 9:16/16:9/1:1, ajusta resolucao/FPS, "
+   "legendas automaticas (Whisper local) ou SRT, trilha sonora, zoom dinamico e cortes de inicio/fim. Nunca sobrescreve o original. "
+   "Salva em Videos\\Editados (na pasta do usuario) e devolve o caminho final.")
+def edit_video(input_path, output_path=None, remove_silence=False, silence_db=-35.0,
+               silence_min_seconds=0.5, silence_margin_seconds=0.2, aspect="original",
+               resolution="original", fps=30, zoom_jump_cuts=False, subtitles="none",
+               music=None, music_volume_db=-25.0, trim_start=None, trim_end=None):
+    ff = _ffmpeg_bin()
+    if not ff:
+        return fail("FFmpeg nao encontrado no Jarvis.")
+    src = os.path.abspath(os.path.expanduser(str(input_path or "").strip().strip('"')))
+    if not src or not os.path.isfile(src):
+        return fail("Arquivo de video nao encontrado: %s" % input_path)
+    if not src.lower().endswith(_ALLOWED_VIDEO_EXT):
+        return fail("Formato nao suportado para edicao: %s" % os.path.splitext(src)[1])
+    probe = _probe(src) or {}
+    streams = probe.get("streams") or []
+    has_audio = any((s.get("codec_type") == "audio") for s in streams)
+    has_video = any((s.get("codec_type") == "video") for s in streams)
+    if not has_video:
+        return fail("O arquivo nao tem trilha de video.")
+    dur_total = None
+    try:
+        dur_total = float((probe.get("format") or {}).get("duration"))
+    except Exception:
+        pass
+    orig_stem = os.path.splitext(os.path.basename(src))[0]
+    if output_path:
+        out = os.path.abspath(os.path.expanduser(str(output_path).strip().strip('"')))
+        if not out.lower().endswith(".mp4"):
+            out += ".mp4"
+        if os.path.normcase(out) == os.path.normcase(src):
+            return fail("O arquivo de saida nao pode ser o mesmo do original.")
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+    else:
+        out = _unique_path(EDIT_DIR, orig_stem + "_EDITADO", ".mp4")
+
+    temps = []
+    try:
+        work = src
+        # 0) cortes de inicio/fim
+        trim_start = float(trim_start) if trim_start not in (None, "") else None
+        trim_end = float(trim_end) if trim_end not in (None, "") else None
+        # 1) remover silencio (detecta e recorta com margem)
+        if remove_silence:
+            silences = _detect_silences(work, float(silence_db), float(silence_min_seconds))
+            cuts = []
+            for a, b in silences:
+                if dur_total is not None and a >= dur_total - 0.05:
+                    continue
+                cuts.append([max(0.0, a - 0.0), min(dur_total or b, b)])
+            # mantem margem de fala: expande os cortes de silencio para dentro? na pratica cortamos o silencio
+            # deixando `margin` de respiro: comeca o corte margin depois do inicio do silencio (ou no meio se curto)
+            keep = []
+            prev = 0.0
+            for a, b in cuts:
+                m = max(0.0, float(silence_margin_seconds))
+                start_cut = a + (m / 2.0 if (b - a) > m else 0.0)
+                end_cut = b - (m / 2.0 if (b - a) > m else 0.0)
+                if end_cut <= start_cut:
+                    continue
+                if start_cut > prev + 0.02:
+                    keep.append((prev, start_cut))
+                prev = end_cut
+            end_lim = dur_total if dur_total else prev
+            if prev < end_lim - 0.02:
+                keep.append((prev, end_lim))
+            if keep and (len(keep) > 1 or abs(keep[0][0]) > 0.05 or abs(keep[0][1] - (dur_total or keep[0][1])) > 0.05):
+                tmp_cut = os.path.join(_TMP, "edit_%s_cut.mp4" % _now_tag())
+                os.makedirs(_TMP, exist_ok=True)
+                temps.append(tmp_cut)
+                fc = []
+                cat_labels = []
+                for i, (a, b) in enumerate(keep):
+                    fc.append("[0:v]trim=start=%.3f:end=%.3f,setpts=PTS-STARTPTS[v%d]" % (a, b, i))
+                    cat_labels.append("[v%d]" % i)
+                    if has_audio:
+                        fc.append("[0:a]atrim=start=%.3f:end=%.3f,asetpts=PTS-STARTPTS[a%d]" % (a, b, i))
+                        cat_labels.append("[a%d]" % i)
+                if has_audio:
+                    fc.append("%sconcat=n=%d:v=1:a=1[vout][aout]" % ("".join(cat_labels), len(keep)))
+                    cmd = [ff, "-y", "-hide_banner", "-loglevel", "error", "-i", work,
+                           "-filter_complex", ";".join(fc), "-map", "[vout]", "-map", "[aout]",
+                           "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+                           "-c:a", "aac", "-b:a", "160k", tmp_cut]
+                else:
+                    fc.append("%sconcat=n=%d:v=1:a=0[vout]" % ("".join(cat_labels), len(keep)))
+                    cmd = [ff, "-y", "-hide_banner", "-loglevel", "error", "-i", work,
+                           "-filter_complex", ";".join(fc), "-map", "[vout]",
+                           "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+                           "-an", tmp_cut]
+                code, o, e = _run(cmd)
+                if code != 0:
+                    return fail("Falha ao remover silencio: %s" % (e[-300:] if e else "erro no ffmpeg"))
+                work = tmp_cut
+                dur_total = None
+
+        # 2) calcula alvo de resolucao/proporcao
+        aspect = str(aspect or "original").strip().lower().replace(" ", "")
+        resolution = str(resolution or "original").strip().lower()
+        base_h = None
+        if resolution in ("1080p", "1080"):
+            base_h = 1080
+        elif resolution in ("720p", "720"):
+            base_h = 720
+        elif resolution in ("480p", "480"):
+            base_h = 480
+        aspect_map = {"9:16": (9, 16), "16:9": (16, 9), "1:1": (1, 1), "4:5": (4, 5),
+                      "3:4": (3, 4), "4:3": (4, 3), "21:9": (21, 9), "vertical": (9, 16),
+                      "horizontal": (16, 9), "quadrado": (1, 1), "square": (1, 1)}
+        target = None
+        if aspect in aspect_map:
+            ra, rb = aspect_map[aspect]
+            if base_h is None:
+                base_h = 1080
+            if ra >= rb:
+                w_t = int(round(base_h * ra / float(rb)))
+                h_t = base_h
+            else:
+                h_t = int(round(base_h * rb / float(ra)))
+                w_t = base_h
+            w_t -= w_t % 2
+            h_t -= h_t % 2
+            target = (w_t, h_t)
+        elif base_h is not None:
+            target = (None, base_h)  # mantem proporcao, altura definida
+
+        vf = []
+        if target:
+            w_t, h_t = target
+            if w_t is None:
+                vf.append("scale=-2:%d" % h_t)
+            else:
+                vf.append("scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1" % (w_t, h_t, w_t, h_t))
+        if fps:
+            try:
+                fps = max(1, int(fps))
+                vf.append("fps=%d" % fps)
+            except Exception:
+                pass
+        if zoom_jump_cuts:
+            # zoom suave pulsando: 1.0 -> 1.06 a cada ~2s (usa as dimensoes do alvo ou do proprio video)
+            if target and target[0]:
+                w_z, h_z = target
+            else:
+                vs = next((s for s in streams if s.get("codec_type") == "video"), {})
+                w_z = int(vs.get("width") or 1280)
+                h_z = int(vs.get("height") or 720)
+                w_z -= w_z % 2
+                h_z -= h_z % 2
+            vf.append("zoompan=z='if(lt(mod(on,60),30),1.0,1.06)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=%dx%d:fps=%d" % (w_z, h_z, fps or 30))
+        # legendas
+        subs_arg = str(subtitles or "none").strip()
+        srt_file = None
+        sub_note = None
+        if subs_arg and subs_arg.lower() not in ("none", "nao", "false", "0", ""):
+            os.makedirs(_TMP, exist_ok=True)
+            srt_file = os.path.join(_TMP, "edit_%s.srt" % _now_tag())
+            temps.append(srt_file)
+            if subs_arg.lower() == "auto":
+                ok_sub, msg_sub = _auto_subtitles(work, srt_file, "pt")
+                if not ok_sub:
+                    sub_note = "sem legendas (%s)" % msg_sub
+                    srt_file = None
+            else:
+                sp = os.path.abspath(os.path.expanduser(subs_arg.strip('"')))
+                if os.path.isfile(sp):
+                    shutil.copyfile(sp, srt_file)
+                else:
+                    sub_note = "SRT nao encontrado (%s)" % subs_arg
+                    srt_file = None
+            if srt_file:
+                # roda o ffmpeg com cwd=TMP para usar o nome do srt sem escape de caminho
+                base_srt = os.path.basename(srt_file)
+                vf.append("subtitles=filename=%s:force_style='Fontname=Arial,Fontsize=16,Bold=1,PrimaryColour=&H0000FFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV=50'" % base_srt)
+        # musica
+        use_music = None
+        if music:
+            mp = os.path.abspath(os.path.expanduser(str(music).strip().strip('"')))
+            if os.path.isfile(mp):
+                use_music = mp
+            else:
+                sub_note = (sub_note + "; " if sub_note else "") + "musica nao encontrada (%s)" % music
+        cmd = [ff, "-y", "-hide_banner", "-loglevel", "error"]
+        cwd = _TMP if srt_file else None
+        if trim_start is not None:
+            cmd += ["-ss", str(max(0.0, float(trim_start)))]
+        if trim_end is not None:
+            st = float(trim_start or 0.0)
+            cmd += ["-t", str(max(0.05, float(trim_end) - st))]
+        cmd += ["-i", work]
+        if use_music:
+            cmd += ["-stream_loop", "-1", "-i", use_music]
+        fc_parts = []
+        if vf:
+            fc_parts.append("[0:v]%s[vout]" % ",".join(vf))
+        if use_music:
+            vol = max(-60.0, min(20.0, float(music_volume_db)))
+            if has_audio:
+                fc_parts.append("[1:a]volume=%.1fdB[m]" % vol)
+                fc_parts.append("[0:a][m]amix=inputs=2:duration=first:dropout_transition=2[aout]")
+            else:
+                fc_parts.append("[1:a]volume=%.1fdB[aout]" % vol)
+        if fc_parts:
+            cmd += ["-filter_complex", ";".join(fc_parts)]
+            if vf:
+                cmd += ["-map", "[vout]"]
+            elif has_video:
+                cmd += ["-map", "0:v"]
+            if use_music or has_audio:
+                cmd += ["-map", "[aout]" if use_music else "0:a?"]
+            else:
+                cmd += ["-an"]
+        else:
+            if has_audio:
+                cmd += ["-map", "0:v", "-map", "0:a"]
+            else:
+                cmd += ["-an"]
+        cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"]
+        if has_audio or use_music:
+            cmd += ["-c:a", "aac", "-b:a", "160k", "-shortest"]
+        cmd += ["-movflags", "+faststart", out]
+        code, o, e = _run(cmd, cwd=cwd)
+        if code != 0:
+            return fail("Falha ao renderizar o video: %s" % ((e or o or "erro no ffmpeg")[-350:]))
+        if not os.path.exists(out) or os.path.getsize(out) < 500:
+            return fail("O ffmpeg terminou mas o arquivo final saiu vazio.")
+        info = _probe(out) or {}
+        dur_out = None
+        try:
+            dur_out = round(float((info.get("format") or {}).get("duration")), 2)
+        except Exception:
+            pass
+        detail = "Video editado e salvo em %s" % out
+        if sub_note:
+            detail += " (aviso: %s)" % sub_note
+        return ok(detail, {"path": out, "input": src, "duration": dur_out,
+                           "remove_silence": bool(remove_silence), "aspect": aspect,
+                           "resolution": resolution, "fps": fps,
+                           "subtitles": bool(srt_file), "music": bool(use_music)})
+    except Exception as e:
+        return fail("Erro ao editar video: %s" % e)
+    finally:
+        for p in temps:
+            try:
+                if p and os.path.exists(p):
+                    os.remove(p)
+            except Exception:
+                pass

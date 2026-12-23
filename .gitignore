@@ -10,3 +10,4 @@ tmp/
 state.json
 state.json.bak-*
 *.bak-*
+tools/

@@ -25,3 +25,4 @@ scipy==1.18.1
 scikit-learn==1.10.0
 librosa==1.0.1
 tqdm==4.70.2
+gradio_client==2.7.2
