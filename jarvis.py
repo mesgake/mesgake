@@ -73,6 +73,7 @@ DEFAULT_CONFIG = {
     "min_rms": 28,
     "vad_threshold": 0.5,
     "debug": False,
+    "opencode_timeout": 0,
     "opencode_screen_skip_prefixes": ["nim/"],
     "opencode_info_prefixes": ["opencode/"],
     "max_chefe_per_speech": 1,
@@ -393,6 +394,95 @@ def _announce_game_mode():
             pass
 
 
+_CANCEL_TASK_FLAG = False
+_CHAT_DIR = os.path.join(TMP, "chat")
+_CHAT_LOCK = threading.Lock()
+_CHAT_ACTIVE_ID = [None]   # id do pedido do chat CMD em andamento
+_CHAT_SPOKE = [0]          # quantas falas foram capturadas para o chat
+_ENGINE = [None]           # instancia do Engine, para o botao/UDP cancelar tambem a fila
+
+
+def _chat_write(cid, lines, done):
+    """Escreve a resposta do chat CMD de forma atomica."""
+    try:
+        os.makedirs(_CHAT_DIR, exist_ok=True)
+        p = os.path.join(_CHAT_DIR, "res_%s.json" % cid)
+        tmp = p + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"id": cid, "lines": lines, "done": done}, f, ensure_ascii=False)
+        os.replace(tmp, p)
+    except Exception as e:
+        debug("chat write erro: %s" % e)
+
+
+def _chat_read(cid):
+    try:
+        p = os.path.join(_CHAT_DIR, "res_%s.json" % cid)
+        if os.path.exists(p):
+            with open(p, "r", encoding="utf-8") as f:
+                return json.load(f)
+    except Exception:
+        pass
+    return {"id": cid, "lines": [], "done": False}
+
+
+def _chat_append(text):
+    """Chamado pelo speak(): espelha a fala do Jarvis no chat CMD ativo."""
+    cid = _CHAT_ACTIVE_ID[0]
+    if not cid or not text:
+        return
+    with _CHAT_LOCK:
+        _CHAT_SPOKE[0] += 1
+        d = _chat_read(cid)
+        lines = [x for x in d.get("lines") or [] if x]
+        if not lines or lines[-1] != text:
+            lines.append(text)
+        _chat_write(cid, lines, False)
+
+
+def _chat_finish(cid=None, text=None):
+    cid = cid or _CHAT_ACTIVE_ID[0]
+    if not cid:
+        return
+    with _CHAT_LOCK:
+        d = _chat_read(cid)
+        lines = [x for x in d.get("lines") or [] if x]
+        if text and (not lines or lines[-1] != text):
+            lines.append(text)
+        _chat_write(cid, lines, True)
+        if _CHAT_ACTIVE_ID[0] == cid:
+            _CHAT_ACTIVE_ID[0] = None
+            _CHAT_SPOKE[0] = 0
+
+
+def _cancel_current_task(reason="botao"):
+    """Cancela fala + tarefa OpenCode em andamento (pedido por voz/botao/chat)."""
+    global _CANCEL_TASK_FLAG
+    _STOP_SPEAKING.set()
+    _CANCEL_TASK_FLAG = True
+    cancelled = False
+    try:
+        cancelled = bool(cancel_opencode())
+    except Exception:
+        cancelled = False
+    eng = _ENGINE[0]
+    if eng is not None:
+        if eng.job is not None:
+            eng.job["cancel_requested"] = True
+        eng.queued_command = None
+    try:
+        global _pending_speech
+        with _pending_lock:
+            _pending_speech.clear()
+    except Exception:
+        pass
+    if cancelled:
+        log("Tarefa OpenCode cancelada (%s)" % reason)
+    else:
+        log("Interrupcao solicitada (%s); sem tarefa OpenCode ativa" % reason)
+    return cancelled
+
+
 def _control_server():
     """Escuta os botoes do overlay e o supervisor (UDP 50508)."""
     try:
@@ -407,13 +497,20 @@ def _control_server():
             data, _addr = s.recvfrom(2048)
             msg = json.loads(data.decode("utf-8", "replace"))
             if msg.get("t") == "stop":
-                _STOP_SPEAKING.set()
-                log("Interrupcao de fala solicitada pelo botao")
+                _cancel_current_task("botao overlay")
             elif msg.get("t") == "stop_listen":
                 _STOP_LISTENING.set()
                 log("Escuta cancelada pelo botao PARAR")
             elif msg.get("t") == "game_announce":
                 threading.Thread(target=_announce_game_mode, daemon=True, name="game-announce").start()
+            elif msg.get("t") == "ping" and msg.get("reply"):
+                try:
+                    rs = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                    rs.sendto(json.dumps({"t": "pong"}).encode("utf-8"),
+                              ("127.0.0.1", int(msg["reply"])))
+                    rs.close()
+                except Exception:
+                    pass
         except Exception:
             pass
 
@@ -1321,6 +1418,20 @@ def install_launch_guard():
         log("aviso: trava de abertura de app nao instalada: %s" % e)
 
 
+def _cancel_voice_control(n):
+    """Reconhece pedidos de cancelamento/interrupcao por voz e mata a tarefa em andamento."""
+    if (n in ("cancela", "cancelar", "parar", "pare", "aborta", "abortar", "interrompe", "interromper",
+              "cancelar tudo", "cancela tudo", "parar tudo", "para tudo", "aborta tudo", "abortar tudo",
+              "para de pensar", "pare de pensar")
+        or re.search(r"\b(cancela|cancelar|aborta|abortar|interrompe|interromper|para|parar|pare)\b"
+                     r"(?:\s+\w+){0,4}\s*\b(tarefas?|comandos?|trabalhos?|processos?|isso|tudo|opencode|open code|agente|coisas?)\b", n)):
+        _cancel_current_task("comando de voz")
+        if _ENGINE[0] is not None and _ENGINE[0].job is not None:
+            _ENGINE[0].job["done"].set()
+        return ("Tarefas canceladas, chefe. Parei tudo.", None)
+    return None
+
+
 def local_control_only(text, now):
     """Classificador puro usado quando o OpenCode e o principal: so controle (sem efeitos colaterais).
 
@@ -1347,7 +1458,7 @@ def local_control_only(text, now):
         if re.search(r"\bbom dia\b", n):
             return _morning_start(now)
         return (greeting_response(n, now), None)
-    return None
+    return _cancel_voice_control(n)
 
 
 def local_command(text, now):
@@ -1388,17 +1499,10 @@ def local_command(text, now):
         return ("O cérebro local já está vazio, chefe.", None)
     if re.search(r"\b((o )?que voce aprendeu|quantas coisas voce sabe|quantas perguntas voce sabe|quantos aprendizados|tamanho do cerebro|status do cerebro|como esta o cerebro|o que tem no cerebro)\b", n):
         return ("Já aprendi %d respostas no cérebro local, chefe. Perguntas repetidas ou parecidas eu respondo na hora, sem gastar tokens." % _brain_count(), None)
-    # cancelar tarefa do OpenCode em andamento
-    if re.search(r"\b(cancela|cancelar|aborta|abortar|interrompe|interromper|para|parar)\b.*\b(tarefa|comando|trabalho|isso|tudo|opencode|open code|agente|processo)\b", n) \
-       or n in ("cancela", "cancelar"):
-        if cancel_opencode():
-            return ("Tarefa cancelada, chefe.", None)
-        if n in ("cancela", "cancelar"):
-            return (random.choice([
-                "Sem problema, chefe. Fico por aqui caso precise.",
-                "Como quiser, chefe. É só chamar quando precisar.",
-            ]), None)
-        return ("Não há nenhuma tarefa rodando agora, chefe.", None)
+    # cancelar tarefa em andamento (voz): "cancelar", "cancelar tarefas", "aborta isso", "para tudo"
+    cancel = _cancel_voice_control(n)
+    if cancel:
+        return cancel
     # cancelar
     if n in ("cancela", "cancelar", "nada", "deixa", "deixa pra la", "esquece", "nao", "deixa quieto"):
         return (random.choice([
@@ -3344,6 +3448,7 @@ def _speak_impl(text, cfg=CFG, info=None):
     if not clean or not normalize(clean):
         return
     log("JARVIS: %s" % clean)
+    _chat_append(clean)
     _tts_counter += 1
     ok = False
     ov_started = [False]
@@ -3824,12 +3929,13 @@ def _kill_tree(pid):
 
 
 def cancel_opencode():
+    """Mata a arvore de processos do OpenCode e marca cancelamento (impede tentar outro modelo)."""
     global _oc_cancel_flag
     with _oc_lock:
+        _oc_cancel_flag = True
         p = _oc_proc
         if p is None or p.poll() is not None:
             return False
-        _oc_cancel_flag = True
     _kill_tree(p.pid)
     return True
 
@@ -3886,6 +3992,9 @@ def run_opencode(command, retry=True):
     if CFG.get("force_no_cloud", False):
         models = []
     for model in models:
+        if _CANCEL_TASK_FLAG or _oc_cancel_flag:
+            log("OpenCode interrompido antes de tentar %s" % model)
+            return "Tarefa cancelada, chefe."
         res = _run_opencode_model(command, model, retry)
         if res is _OC_QUOTA:
             saw_quota = True
@@ -3895,6 +4004,8 @@ def run_opencode(command, retry=True):
             return res
         saw_fail = True
         log("OpenCode falhou no modelo %s, tentando o proximo" % model)
+    if _CANCEL_TASK_FLAG or _oc_cancel_flag:
+        return "Tarefa cancelada, chefe."
     # nenhum modelo devolveu texto: a nuvem esta inutil agora
     if saw_quota:
         _mark_oc_quota()
@@ -3967,8 +4078,8 @@ def _run_opencode_model(command, model, retry=True):
     cmd.append(msg)
     debug("opencode cmd: %s" % " ".join(cmd[:-1]))
     t0 = time.time()
-    with _oc_lock:
-        _oc_cancel_flag = False
+    if _CANCEL_TASK_FLAG or _oc_cancel_flag:
+        return "Tarefa cancelada, chefe."
     p = None
     out = ""
     err = ""
@@ -3978,16 +4089,21 @@ def _run_opencode_model(command, model, retry=True):
                              creationflags=subprocess.CREATE_NO_WINDOW)
         with _oc_lock:
             _oc_proc = p
-        try:
-            out, err = p.communicate(timeout=float(CFG.get("opencode_timeout", 240)))
-        except subprocess.TimeoutExpired:
-            _kill_tree(p.pid)
+        # sem limite de tempo por padrao: tarefas grandes so param quando o chefe mandar
+        oc_timeout = float(CFG.get("opencode_timeout", 0) or 0)
+        if oc_timeout > 0:
             try:
-                out, err = p.communicate(timeout=5)
-            except Exception:
-                out, err = "", ""
-            log("OpenCode timeout")
-            return "Desculpe, chefe, isso demorou demais e eu cancelei."
+                out, err = p.communicate(timeout=oc_timeout)
+            except subprocess.TimeoutExpired:
+                _kill_tree(p.pid)
+                try:
+                    out, err = p.communicate(timeout=5)
+                except Exception:
+                    out, err = "", ""
+                log("OpenCode timeout (configurado: %ss)" % oc_timeout)
+                return "Desculpe, chefe, isso demorou demais e eu cancelei."
+        else:
+            out, err = p.communicate()
     except Exception as e:
         log("OpenCode erro ao executar: %s" % e)
         return "Desculpe, chefe, tive um problema ao rodar o assistente."
@@ -3995,7 +4111,7 @@ def _run_opencode_model(command, model, retry=True):
         with _oc_lock:
             if _oc_proc is p:
                 _oc_proc = None
-    if _oc_cancel_flag:
+    if _CANCEL_TASK_FLAG or _oc_cancel_flag:
         log("OpenCode cancelado")
         return "Tarefa cancelada, chefe."
     out = out or ""
@@ -4764,7 +4880,8 @@ class Engine:
             resp, action = local
             if action == "exit":
                 speak(resp)
-                ov_send({"t": "quit"})
+                if source != "cmd":
+                    ov_send({"t": "quit"})
                 return "exit"
             if action == "reset":
                 reset_session()
@@ -4829,6 +4946,10 @@ class Engine:
             speak("Isso envolve programar ou mexer no sistema, chefe. Confirma?")
             self.follow_until = time.time() + 15
             return None
+        global _CANCEL_TASK_FLAG
+        with _oc_lock:
+            _oc_cancel_flag = False
+        _CANCEL_TASK_FLAG = False
         job = {
             "command": command,
             "source": source,
@@ -4838,6 +4959,8 @@ class Engine:
             "started": time.time(),
             "last_notice": time.time(),
             "ack_spoken": False,
+            "cancel_requested": False,
+            "chat_id": None,
         }
 
         def _bg_opencode():
@@ -4855,9 +4978,54 @@ class Engine:
         self.follow_until = 0.0
         return None
 
+    def _drain_chat_requests(self):
+        """Processa pedidos do chat CMD (arquivos tmp/chat/req_*.json) no loop principal."""
+        try:
+            paths = sorted(glob.glob(os.path.join(_CHAT_DIR, "req_*.json")))
+        except Exception:
+            return False
+        for path in paths:
+            cid = os.path.basename(path)[4:-5]
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                text = str(data.get("text") or "").strip()
+            except Exception:
+                text = ""
+            try:
+                os.remove(path)
+            except Exception:
+                pass
+            if not text:
+                _chat_finish(cid, "Não ouvi nada no chat, chefe.")
+                return True
+            if _CHAT_ACTIVE_ID[0] is not None and _CHAT_ACTIVE_ID[0] != cid:
+                _chat_finish()
+            with _CHAT_LOCK:
+                _CHAT_ACTIVE_ID[0] = cid
+                _CHAT_SPOKE[0] = 0
+            log("Chat CMD: %s" % text[:200])
+            try:
+                res = self.handle_transcript(text, source="cmd")
+            except Exception as e:
+                log("Erro no chat CMD: %s" % e)
+                _chat_finish(cid, "Desculpe, chefe, tive um erro inesperado no chat.")
+                return True
+            job = self.job
+            if job is not None and not job["done"].is_set():
+                job["chat_id"] = cid
+                return True  # a resposta sai quando a tarefa terminar
+            if isinstance(res, tuple) and res[0] and _CHAT_SPOKE[0] == 0:
+                speak(res[0])
+            _chat_finish(cid)
+            return True
+        return False
+
     def _poll_jobs(self):
         """Chamado no loop principal: fala o resultado de tarefas do OpenCode sem travar a escuta."""
         global _pending_speech
+        if self._drain_chat_requests():
+            return True
         item = None
         with _pending_lock:
             if _pending_speech:
@@ -4874,6 +5042,13 @@ class Engine:
         now = time.time()
         if job["done"].is_set():
             self.job = None
+            if job.get("cancel_requested"):
+                self.queued_command = None
+                cid = job.get("chat_id")
+                if cid:
+                    d = _chat_read(cid)
+                    _chat_finish(cid, None if (d.get("lines") or []) else "Tarefa cancelada, chefe.")
+                return True
             raw = job["result"] or "Desculpe, chefe, não consegui concluir isso agora."
             spoken, media = extract_media(raw)
             if not spoken:
@@ -4889,6 +5064,8 @@ class Engine:
             self.flush_audio()
             speak(spoken, info=info)
             self.flush_audio()
+            if job.get("chat_id"):
+                _chat_finish(job["chat_id"])
             q = self.queued_command
             self.queued_command = None
             if q and time.time() - q.get("time", 0) <= 60.0:
@@ -5467,6 +5644,7 @@ def main():
         log("AVISO: config.json invalido (%s); usando configuracoes padrao" % CONFIG_ERROR)
     log("OpenCode: %s" % OPENCODE)
     eng = Engine()
+    _ENGINE[0] = eng
     install_launch_guard()
     try:
         import jarvis_tools

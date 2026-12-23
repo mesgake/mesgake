@@ -135,7 +135,7 @@ class SpeakButton(QWidget):
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         self.setCursor(Qt.PointingHandCursor)
-        self.setToolTip("Interromper a fala do Jarvis e falar agora")
+        self.setToolTip("Interromper a fala ou cancelar a tarefa em andamento")
         self.hover = False
         self.pressed = False
         self.setFixedSize(124, 30)
@@ -743,10 +743,10 @@ class Overlay(QWidget):
             self._timer_interval = interval_ms
             self.timer.setInterval(interval_ms)
 
-        # botao INTERROMPER: aparece clicavel embaixo do painel so enquanto o Jarvis fala
-        if self.state != "speaking" and self.btn_stop.clicked:
+        # botao INTERROMPER: aparece clicavel embaixo do painel enquanto o Jarvis fala OU pensa/faz tarefa
+        if self.state not in ("speaking", "thinking") and self.btn_stop.clicked:
             self.btn_stop.clicked = False
-        if self.state == "speaking" and visible and not self.btn_stop.clicked:
+        if self.state in ("speaking", "thinking") and visible and not self.btn_stop.clicked:
             m = ease_in_out(self.mode_anim)
             px = lerp(CARD_RECT[0], EXP_RECT[0], m)
             pw = lerp(CARD_RECT[2], EXP_RECT[2], m)
