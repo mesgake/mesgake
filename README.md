@@ -158,7 +158,8 @@ Edite `config.json` para ajustar o comportamento. Principais opções:
 | `tts_engine` | Motor de voz: `xtts`, `canora`, `kokoro`, `edge`, `sapi` | `xtts` |
 | `xtts_speaker_wav` | Referência de voz (em `models/xtts/`) | `ref_rogerio_clean.wav` |
 | `xtts_speed` / `xtts_temperature` | Velocidade/expressividade da voz | `1.03` / `0.65` |
-| `xtts_stream` | `false` = fala inteira (mais natural); `true` = por frases | `false` |
+| `xtts_stream` | `true` = streaming por frases (começa a falar antes); `false` = fala inteira | `true` |
+| `ack_after_seconds` | Aviso falado "Já estou vendo, chefe." se a tarefa demorar mais que isso (`0` desliga) | `1.0` |
 | `wake_threshold` / `min_rms` / `vad_threshold` | Sensibilidade da ativação/microfone | ajustar se não ouvir ou ativar demais |
 | `whisper_small` / `whisper_device` | Modelo Whisper e dispositivo (`auto`/`cuda`/`cpu`) | `large-v3-turbo` / `auto` |
 | `opencode_enabled` / `opencode_models` | Usar OpenCode e lista de modelos (fallback em ordem) | habilitado |
