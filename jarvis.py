@@ -2649,6 +2649,24 @@ def _xtts_synth_raw(text, speed=1.03, speaker_wav=None, language="pt"):
 _PUNCT_SPOKEN_WORDS = ("ponto", "interrogacao", "exclamacao", "virgula", "reticencias")
 
 
+def _tts_cache_mark_ok(cached):
+    """Marca o WAV em cache como ja conferido (sem pontuacao falada)."""
+    if not cached:
+        return
+    try:
+        with open(cached + ".ok", "w", encoding="utf-8") as f:
+            f.write("ok")
+    except Exception:
+        pass
+
+
+def _tts_cache_is_ok(cached):
+    try:
+        return bool(cached) and os.path.exists(cached) and os.path.exists(cached + ".ok")
+    except Exception:
+        return False
+
+
 def _tts_spoken_punct(text, samples, sr):
     """True se o audio gerado parece ter FALADO o nome de uma pontuacao que esta no texto.
 
@@ -3021,6 +3039,7 @@ def prewarm_tts():
         "Desculpe, chefe, não consegui concluir isso agora.",
         "Não consegui fazer isso agora, chefe. Pode pedir de outro jeito?",
         "Isso envolve programar ou mexer no sistema, chefe. Confirma?",
+        "Modo gamer ativado, chefe! Liberando a placa de vídeo. Quando quiser voltar, abra o start_jarvis.bat.",
         GAME_ANNOUNCE_TEXT,
     ]
     import soundfile as sf
@@ -3040,6 +3059,7 @@ def prewarm_tts():
                 tmp = os.path.join(TMP, "prewarm_%d.wav" % os.getpid())
                 sf.write(tmp, samples, sr)
                 shutil.copyfile(tmp, cached)
+                _tts_cache_mark_ok(cached)
                 os.remove(tmp)
                 debug("TTS preaquecido: %s" % clean)
         except Exception as e:
@@ -3729,6 +3749,28 @@ def _speak_impl(text, cfg=CFG, info=None):
                                                        "xtts_repetition_penalty", "xtts_length_penalty"))
             key = hashlib.sha1(("xtts3_periodfix|%s|%s|%s|%s" % (clean, os.path.basename(xref), xspeed, vtag)).encode("utf-8")).hexdigest()
             cached = _cache_path(key, ".wav")
+            if cached and os.path.exists(cached) and os.path.getsize(cached) > 500 and not _tts_cache_is_ok(cached):
+                # cache antigo (sem marca de conferencia): verifica uma vez se a pontuacao nao foi falada
+                bad_cache = False
+                try:
+                    import soundfile as _sf
+                    _cs, _csr = _sf.read(cached, dtype="float32")
+                    bad_cache = _tts_spoken_punct(clean, _cs, _csr)
+                except Exception as e:
+                    debug("conferencia do cache falhou: %s" % e)
+                if bad_cache:
+                    log("TTS: cache antigo com pontuacao falada; apagando e regerando: %r" % clean[:80])
+                    try:
+                        os.remove(cached)
+                    except Exception:
+                        pass
+                    try:
+                        os.remove(cached + ".ok")
+                    except Exception:
+                        pass
+                    cached = None
+                else:
+                    _tts_cache_mark_ok(cached)
             if cached and os.path.exists(cached) and os.path.getsize(cached) > 500:
                 debug("TTS XTTS em cache")
                 _ov_begin()
@@ -3772,9 +3814,14 @@ def _speak_impl(text, cfg=CFG, info=None):
                                             joined.append(gap)
                                         joined.append(s)
                                     tmp_full = os.path.join(TMP, "xtts_%d_%d_full.wav" % (os.getpid(), _tts_counter))
-                                    sf.write(tmp_full, np.concatenate(joined), sr_last)
-                                    shutil.copyfile(tmp_full, cached)
-                                    os.remove(tmp_full)
+                                    _joined = np.concatenate(joined)
+                                    if _tts_spoken_punct(clean, _joined, sr_last):
+                                        log("TTS: resposta completa falou pontuacao; nao vou guardar no cache")
+                                    else:
+                                        sf.write(tmp_full, _joined, sr_last)
+                                        shutil.copyfile(tmp_full, cached)
+                                        _tts_cache_mark_ok(cached)
+                                        os.remove(tmp_full)
                                 except Exception:
                                     pass
 
@@ -3846,6 +3893,7 @@ def _speak_impl(text, cfg=CFG, info=None):
                             if cached:
                                 try:
                                     shutil.copyfile(wav, cached)
+                                    _tts_cache_mark_ok(cached)
                                 except Exception:
                                     pass
                             _ov_begin()
