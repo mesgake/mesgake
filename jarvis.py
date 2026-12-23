@@ -64,6 +64,9 @@ DEFAULT_CONFIG = {
     "vision_preload": False,
     "vision_idle_unload_seconds": 60,
     "local_llm_keep_alive": "15s",
+    "local_actions_when_primary": True,
+    "tts_punct_guard": True,
+    "tts_punct_retries": 1,
     "pc_control_enabled": True,
     "morning_enabled": True,
     "startup_greeting_enabled": True,
@@ -2409,11 +2412,10 @@ def _xtts_split_chunks(text, for_synthesis=False):
             out.append(p)
     out = [x for x in out if normalize(x)]
     if for_synthesis:
-        # O ponto continua sendo usado acima para separar as frases e criar pausas.
-        # Mas nao enviamos o ponto final ao XTTS, pois algumas vozes o leem como a palavra "ponto".
-        # Interrogacao e exclamacao permanecem para preservar a entonacao.
-        out = [re.sub(r"\.$", "", x).rstrip() for x in out]
-        out = [x for x in out if normalize(x)]
+        # A pontuacao fica no texto para o XTTS dar a entonação certa (pausa/queda no ponto,
+        # subida na interrogacao etc.). O caso raro de o modelo falar o nome da pontuacao
+        # ("ponto") e barrado depois pela conferencia em _tts_spoken_punct.
+        out = [x.strip() for x in out if normalize(x)]
     # primeira frase longa: comeca com um bloco curto (corte natural em virgula) para o audio sair mais rapido
     if out:
         first = out[0]
@@ -2585,7 +2587,7 @@ def _get_xtts():
             return False
 
 
-def _xtts_synth(text, speed=1.03, speaker_wav=None, language="pt"):
+def _xtts_synth_raw(text, speed=1.03, speaker_wav=None, language="pt"):
     """Sintetiza no worker isolado (processo separado) e retorna (float32, 24000)."""
     global _xtts_req_id
     ref = _resolve_xtts_ref(speaker_wav)
@@ -2642,6 +2644,76 @@ def _xtts_synth(text, speed=1.03, speaker_wav=None, language="pt"):
             except Exception:
                 pass
         return _smooth_tts_audio(samples, sr), sr
+
+
+_PUNCT_SPOKEN_WORDS = ("ponto", "interrogacao", "exclamacao", "virgula", "reticencias")
+
+
+def _tts_spoken_punct(text, samples, sr):
+    """True se o audio gerado parece ter FALADO o nome de uma pontuacao que esta no texto.
+
+    A pontuacao e mantida no texto enviado ao XTTS para dar a entonação correta; em raros casos
+    o modelo fala "ponto"/"interrogação" em vez de so fazer a pausa. Conferimos o audio gerado
+    com o Whisper local (o mesmo do Jarvis): se a palavra aparecer sem existir no texto, refaz."""
+    if not CFG.get("tts_punct_guard", True):
+        return False
+    eng = _ENGINE[0]
+    if eng is None or getattr(eng, "small", None) is None:
+        return False
+    try:
+        nt = normalize(text)
+        present = set(nt.split())
+        suspects = []
+        if "." in text and "ponto" not in present:
+            suspects.append("ponto")
+        if "?" in text and "interrogacao" not in present:
+            suspects.append("interrogacao")
+        if "!" in text and "exclamacao" not in present:
+            suspects.append("exclamacao")
+        if "," in text and "virgula" not in present:
+            suspects.append("virgula")
+        if "…" in text and "reticencias" not in present:
+            suspects.append("reticencias")
+        if not suspects:
+            return False
+        import numpy as np
+        x = np.asarray(samples, dtype=np.float32)
+        if x.ndim > 1:
+            x = x.mean(axis=1)
+        if x.size < int(sr * 0.12):
+            return False
+        n16 = max(1, int(len(x) * float(SR) / float(sr)))
+        xi = np.interp(np.linspace(0.0, len(x) - 1, n16), np.arange(len(x)), x).astype(np.float32)
+        a16 = (np.clip(xi, -1.0, 1.0) * 32767.0).astype(np.int16)
+        heard = eng.transcribe(a16, eng.small, beam=1, prompt="")
+        words = set(normalize(heard).split())
+        hit = [w for w in suspects if w in words]
+        if hit:
+            log("TTS: pontuacao falada detectada (%s) em %r -> %r" % (",".join(hit), text[:80], heard[:120]))
+            return True
+        return False
+    except Exception as e:
+        debug("conferencia de pontuacao na fala falhou: %s" % e)
+        return False
+
+
+def _xtts_synth(text, speed=1.03, speaker_wav=None, language="pt"):
+    """Sintetiza preservando a pontuacao (entonação certa) e refazendo se o XTTS verbalizar
+    a pontuacao ("ponto", "interrogação"...). Ultimo recurso (muito raro) tira so a pontuacao final."""
+    tries = 1
+    if CFG.get("tts_punct_guard", True):
+        tries = 1 + max(0, int(CFG.get("tts_punct_retries", 1)))
+    last = None
+    for i in range(tries):
+        samples, sr = _xtts_synth_raw(text, speed, speaker_wav, language)
+        last = (samples, sr)
+        if not _tts_spoken_punct(text, samples, sr):
+            return samples, sr
+        log("TTS: tentativa %d falou pontuacao; gerando de novo" % (i + 1))
+    stripped = re.sub(r"[.,;:!?…]+$", "", text).rstrip()
+    if stripped and normalize(stripped) != normalize(text):
+        return _xtts_synth_raw(stripped, speed, speaker_wav, language)
+    return last
 
 
 _VISION_PREFIX = "@@VISION@@"
@@ -3254,6 +3326,47 @@ def click_on_screen(alvo):
             os.remove(shot)
         except Exception:
             pass
+
+
+_FAST_LOCAL_VERBS_RE = re.compile(
+    r"\b(toca|tocar|coloca|colocar|poe|bota|botar|da|play|pausa|pausar|continua|continuar|retoma|retomar|"
+    r"proxima|proximo|anterior|volta|voltar|abre|abrir|fecha|fechar|inicia|iniciar|entra|entrar|"
+    r"assiste|assistir|aumenta|aumentar|sobe|subir|abaixa|abaixar|diminui|diminuir|baixa|baixar|"
+    r"silencia|silenciar|mudo|muta|mutar|maximiza|maximizar|minimiza|minimizar)\b")
+_FAST_LOCAL_BLOCK_RE = re.compile(
+    r"\b(arquivos?|pastas?|codigos?|programa|programar|scripts?|python|terminal|prompt|projetos?|"
+    r"repositorios?|edita|editar|escreve|escrever|cria|criar|apaga|apagar|deleta|deletar|instala|instalar|"
+    r"desinstala|desinstalar|configura|configurar|mexe|mexer|modifica|modificar|compila|compilar|"
+    r"git|html|css|javascript|node|banco de dados|planilha|documento|pdf)\b")
+_FAST_LOCAL_ACTIONS = {"tocar", "spotify", "pausar", "proxima", "anterior", "abrir_app", "fechar_app",
+                       "pesquisar", "tela_cheia_video", "navegador", "volume", "sequencia", "mensagem", "ferramenta"}
+
+
+def _fast_local_candidate(n):
+    """Pedido com cara de acao simples do PC (musica, abrir app/site, volume...) — pode ir pelo roteador local."""
+    if not n:
+        return False
+    if _FAST_LOCAL_BLOCK_RE.search(n):
+        return False
+    return bool(_FAST_LOCAL_VERBS_RE.search(n))
+
+
+def _is_fast_local_action(act):
+    """So aceita acoes locais simples (nunca respostas conversacionais nem sequencias com acoes pesadas)."""
+    if not isinstance(act, dict):
+        return False
+    a = act.get("acao")
+    if a not in _FAST_LOCAL_ACTIONS:
+        return False
+    if a == "sequencia":
+        subs = [s for s in (act.get("acoes") or []) if isinstance(s, dict)]
+        if not subs:
+            return False
+        for s in subs:
+            sa = s.get("acao")
+            if sa not in _FAST_LOCAL_ACTIONS or sa == "sequencia":
+                return False
+    return True
 
 
 def run_local_action(act, command):
@@ -4062,6 +4175,38 @@ def cancel_opencode():
 _OC_QUOTA = object()
 _OC_QUOTA_UNTIL = [0.0]
 _OC_MODEL_QUOTA_UNTIL = {}   # modelo -> timestamp ate quando fica em cooldown por limite gratis (429)
+_OC_QUOTA_FILE = os.path.join(TMP, "oc_model_cooldown.json")
+_OC_QUOTA_LOADED = [False]
+
+
+def _oc_quota_load():
+    """Carrega os cooldowns de modelos (429) salvos na ultima execucao (vale entre reinicios)."""
+    if _OC_QUOTA_LOADED[0]:
+        return
+    _OC_QUOTA_LOADED[0] = True
+    try:
+        with open(_OC_QUOTA_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        now = time.time()
+        if isinstance(d, dict):
+            for k, v in d.items():
+                try:
+                    till = float(v)
+                except Exception:
+                    continue
+                if till > now:
+                    _OC_MODEL_QUOTA_UNTIL[str(k)] = till
+    except Exception:
+        pass
+
+
+def _oc_quota_save():
+    try:
+        os.makedirs(TMP, exist_ok=True)
+        with open(_OC_QUOTA_FILE, "w", encoding="utf-8") as f:
+            json.dump(_OC_MODEL_QUOTA_UNTIL, f)
+    except Exception:
+        pass
 _QUOTA_RE = re.compile(
     r"freelimitgoactiveerror|free usage limit|go-active|status\W{0,4}(402|429)|\b(402|429)\b|"
     r"quota|insufficient|credit|credito|crédito|balance|saldo|billing|rate.?limit|usage.?limit|"
@@ -4119,6 +4264,7 @@ def _oc_order_models(command):
     Modelos em cooldown por limite gratis (429) sao pulados ate o cooldown acabar."""
     models = list(CFG.get("opencode_models") or [CFG.get("opencode_model") or "opencode/deepseek-v4.1-flash-free"])
     models = _oc_filter_free(models)
+    _oc_quota_load()
     now = time.time()
     ready = [m for m in models if _OC_MODEL_QUOTA_UNTIL.get(m, 0.0) <= now]
     models = ready
@@ -4151,6 +4297,7 @@ def run_opencode(command, retry=True):
         if res is _OC_QUOTA:
             saw_quota = True
             _OC_MODEL_QUOTA_UNTIL[model] = time.time() + quota_mins * 60.0
+            _oc_quota_save()
             log("OpenCode sem credito no modelo %s, tentando o proximo" % model)
             continue
         if res is not _OC_FAIL:
@@ -5047,6 +5194,37 @@ class Engine:
                 # conversa continua apenas se o Jarvis fez uma pergunta
                 self.follow_until = (time.time() + follow) if asks_question(resp) else 0.0
             return None
+        # Atalho local rapido mesmo com o OpenCode como principal: musica, abrir/fechar app ou site,
+        # volume e midia sao resolvidos pelo roteador local (~1 s) em vez de esperar a nuvem
+        # (que pode levar dezenas de segundos). Tarefas complexas continuam indo para o OpenCode.
+        if (oc_primary_now() and CFG.get("local_actions_when_primary", True) and not confirmed
+                and self.job is None and CFG.get("local_llm_enabled", True)
+                and _fast_local_candidate(n_cmd)):
+            fast_act = None
+            try:
+                fast_act = llm_route(command)
+            except Exception as e:
+                log("Roteador local (atalho) falhou: %s" % e)
+            if fast_act and _is_fast_local_action(fast_act):
+                log("Acao local rapida: %s" % fast_act.get("acao"))
+                try:
+                    if (fast_act.get("acao") == "abrir_app"
+                            and normalize(fast_act.get("nome") or "") in ("navegador", "navegador web", "browser", "internet")):
+                        # "abre o Instagram no navegador": o roteador devolve o app generico "navegador";
+                        # se o pedido cita um site conhecido, abre o site direto no navegador.
+                        f_ans = _open_local_target(command) or run_local_action(fast_act, command)
+                    else:
+                        f_ans = run_local_action(fast_act, command)
+                except Exception as e:
+                    log("Acao local rapida falhou: %s" % e)
+                    f_ans = None
+                bad = normalize(f_ans or "")
+                if f_ans and not bad.startswith(("nao achei", "nao consegui", "desculpe")):
+                    remember_turn(command, f_ans)
+                    speak(f_ans)
+                    self.follow_until = (time.time() + follow) if asks_question(f_ans) else 0.0
+                    return None
+                log("Acao local rapida sem sucesso (%r); enviando ao OpenCode" % (f_ans,))
         # cerebro local: pergunta repetida/parecida e respondida sem gastar tokens
         if not confirmed and not needs_confirmation(command) and not oc_primary_now():
             entry, score = brain_search(command)
