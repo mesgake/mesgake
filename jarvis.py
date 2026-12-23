@@ -2647,6 +2647,11 @@ def _xtts_synth_raw(text, speed=1.03, speaker_wav=None, language="pt"):
 
 
 _PUNCT_SPOKEN_WORDS = ("ponto", "interrogacao", "exclamacao", "virgula", "reticencias")
+_TTS_CACHE_OK_VERSION = "v2"
+
+
+def _has_word_stem(words, stem):
+    return any(w.startswith(stem) for w in words)
 
 
 def _tts_cache_mark_ok(cached):
@@ -2655,14 +2660,17 @@ def _tts_cache_mark_ok(cached):
         return
     try:
         with open(cached + ".ok", "w", encoding="utf-8") as f:
-            f.write("ok")
+            f.write(_TTS_CACHE_OK_VERSION)
     except Exception:
         pass
 
 
 def _tts_cache_is_ok(cached):
     try:
-        return bool(cached) and os.path.exists(cached) and os.path.exists(cached + ".ok")
+        if not cached or not os.path.exists(cached) or not os.path.exists(cached + ".ok"):
+            return False
+        with open(cached + ".ok", "r", encoding="utf-8") as f:
+            return f.read().strip() == _TTS_CACHE_OK_VERSION
     except Exception:
         return False
 
@@ -2681,18 +2689,16 @@ def _tts_spoken_punct(text, samples, sr):
     try:
         nt = normalize(text)
         present = set(nt.split())
-        suspects = []
-        if "." in text and "ponto" not in present:
-            suspects.append("ponto")
-        if "?" in text and "interrogacao" not in present:
-            suspects.append("interrogacao")
-        if "!" in text and "exclamacao" not in present:
-            suspects.append("exclamacao")
-        if "," in text and "virgula" not in present:
-            suspects.append("virgula")
-        if "…" in text and "reticencias" not in present:
-            suspects.append("reticencias")
-        if not suspects:
+        suspect_stems = []
+        if "." in text and not _has_word_stem(present, "pont"):
+            suspect_stems.append(("pont", "ponto"))
+        if "?" in text and not _has_word_stem(present, "interrog"):
+            suspect_stems.append(("interrog", "interrogacao"))
+        if "!" in text and not _has_word_stem(present, "exclam"):
+            suspect_stems.append(("exclam", "exclamacao"))
+        if "," in text and not _has_word_stem(present, "virgul"):
+            suspect_stems.append(("virgul", "virgula"))
+        if not suspect_stems:
             return False
         import numpy as np
         x = np.asarray(samples, dtype=np.float32)
@@ -2705,7 +2711,7 @@ def _tts_spoken_punct(text, samples, sr):
         a16 = (np.clip(xi, -1.0, 1.0) * 32767.0).astype(np.int16)
         heard = eng.transcribe(a16, eng.small, beam=1, prompt="")
         words = set(normalize(heard).split())
-        hit = [w for w in suspects if w in words]
+        hit = [label for stem, label in suspect_stems if _has_word_stem(words, stem)]
         if hit:
             log("TTS: pontuacao falada detectada (%s) em %r -> %r" % (",".join(hit), text[:80], heard[:120]))
             return True
@@ -3052,7 +3058,7 @@ def prewarm_tts():
                                                        "xtts_repetition_penalty", "xtts_length_penalty"))
             key = hashlib.sha1(("xtts3_periodfix|%s|%s|%s|%s" % (clean, os.path.basename(xref), xspeed, vtag)).encode("utf-8")).hexdigest()
             cached = _cache_path(key, ".wav")
-            if cached and os.path.exists(cached) and os.path.getsize(cached) > 500:
+            if cached and os.path.exists(cached) and os.path.getsize(cached) > 500 and _tts_cache_is_ok(cached):
                 continue
             samples, sr = _xtts_synth(clean, xspeed, xref)
             if samples is not None and len(samples) > 0 and cached:
