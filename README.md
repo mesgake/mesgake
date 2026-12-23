@@ -159,7 +159,7 @@ Edite `config.json` para ajustar o comportamento. Principais opções:
 | `xtts_speaker_wav` | Referência de voz (em `models/xtts/`) | `ref_rogerio_clean.wav` |
 | `xtts_speed` / `xtts_temperature` | Velocidade/expressividade da voz | `1.03` / `0.65` |
 | `xtts_stream` | `true` = streaming por frases (começa a falar antes); `false` = fala inteira | `true` |
-| `ack_after_seconds` | Aviso falado "Já estou vendo, chefe." se a tarefa demorar mais que isso (`0` desliga) | `1.0` |
+| `ack_after_seconds` | Aviso falado de espera em tarefas demoradas (`0` = desligado, padrão) | `0` |
 | `tts_punct_guard` / `tts_punct_retries` | Mantém a pontuação para a entonação e refaz se o XTTS falar o nome da pontuação | `true` / `1` |
 | `local_actions_when_primary` | Ações simples do PC (música, abrir app/site, volume) pelo roteador local rápido mesmo com OpenCode principal | `true` |
 | `wake_threshold` / `min_rms` / `vad_threshold` | Sensibilidade da ativação/microfone | ajustar se não ouvir ou ativar demais |

@@ -39,6 +39,7 @@ DEFAULT_CONFIG = {
     "xtts_ack": True,
     "xtts_ack_delay": 2.5,
     "ack_after_seconds": 0,
+    "ack_queued": False,
     "whisper_prompt": "Conversa em português do Brasil com o Jarvis, assistente no computador.",
     "canora_voice": "rafael",
     "canora_speed": 1.05,
@@ -2412,10 +2413,11 @@ def _xtts_split_chunks(text, for_synthesis=False):
             out.append(p)
     out = [x for x in out if normalize(x)]
     if for_synthesis:
-        # A pontuacao fica no texto para o XTTS dar a entonação certa (pausa/queda no ponto,
-        # subida na interrogacao etc.). O caso raro de o modelo falar o nome da pontuacao
-        # ("ponto") e barrado depois pela conferencia em _tts_spoken_punct.
-        out = [x.strip() for x in out if normalize(x)]
+        # O ponto final serve para dividir as frases (acima) e vira pausa entre os blocos,
+        # mas nao vai para o XTTS: se ele recebe o ".", em alguns casos fala a palavra "ponto"
+        # em vez de so fazer a pausa. Interrogacao/exclamacao continuam para manter a entonacao.
+        out = [re.sub(r"\.$", "", x).rstrip() for x in out]
+        out = [x for x in out if normalize(x)]
     # primeira frase longa: comeca com um bloco curto (corte natural em virgula) para o audio sair mais rapido
     if out:
         first = out[0]
@@ -2647,7 +2649,7 @@ def _xtts_synth_raw(text, speed=1.03, speaker_wav=None, language="pt"):
 
 
 _PUNCT_SPOKEN_WORDS = ("ponto", "interrogacao", "exclamacao", "virgula", "reticencias")
-_TTS_CACHE_OK_VERSION = "v2"
+_TTS_CACHE_OK_VERSION = "v3"
 
 
 def _has_word_stem(words, stem):
@@ -2696,8 +2698,6 @@ def _tts_spoken_punct(text, samples, sr):
             suspect_stems.append(("interrog", "interrogacao"))
         if "!" in text and not _has_word_stem(present, "exclam"):
             suspect_stems.append(("exclam", "exclamacao"))
-        if "," in text and not _has_word_stem(present, "virgul"):
-            suspect_stems.append(("virgul", "virgula"))
         if not suspect_stems:
             return False
         import numpy as np
@@ -3023,12 +3023,7 @@ def prewarm_tts():
         "Feito, chefe.",
         "Pronto, chefe.",
         "Pronto, chefe!",
-        "Já estou vendo, chefe.",
         "Já estou abrindo, chefe.",
-        "Deixa comigo, chefe.",
-        "Um instante, chefe.",
-        "Ainda estou trabalhando nisso, chefe.",
-        "Só mais um instante, chefe. Ainda estou nessa tarefa.",
         "Tarefas canceladas, chefe.",
         "Tarefa cancelada, chefe.",
         "Cancelado, chefe. Não mexi em nada.",
@@ -3049,6 +3044,7 @@ def prewarm_tts():
         GAME_ANNOUNCE_TEXT,
     ]
     import soundfile as sf
+    import numpy as np
     for ph in phrases:
         clean = sanitize_for_speech(ph)
         if not clean:
@@ -3060,7 +3056,26 @@ def prewarm_tts():
             cached = _cache_path(key, ".wav")
             if cached and os.path.exists(cached) and os.path.getsize(cached) > 500 and _tts_cache_is_ok(cached):
                 continue
-            samples, sr = _xtts_synth(clean, xspeed, xref)
+            # mesmas regras da fala ao vivo: frases separadas, ponto final fora do texto do XTTS
+            parts = _xtts_split_chunks(clean, for_synthesis=True)
+            if not parts:
+                continue
+            if len(parts) > 1:
+                chunks = []
+                sr_last = 24000
+                for part in parts:
+                    _s, sr_last = _xtts_synth(part, xspeed, xref)
+                    chunks.append(_s)
+                from numpy import concatenate as _cat
+                gap = np.zeros(int(0.08 * sr_last), dtype=np.float32)
+                joined = []
+                for j, s in enumerate(chunks):
+                    if j:
+                        joined.append(gap)
+                    joined.append(s)
+                samples, sr = _cat(joined), sr_last
+            else:
+                samples, sr = _xtts_synth(parts[0], xspeed, xref)
             if samples is not None and len(samples) > 0 and cached:
                 tmp = os.path.join(TMP, "prewarm_%d.wav" % os.getpid())
                 sf.write(tmp, samples, sr)
@@ -3085,12 +3100,7 @@ PREWARM_PHRASES = [
     "Feito, chefe.",
     "Pronto, chefe.",
     "Pronto, chefe!",
-    "Já estou vendo, chefe.",
     "Já estou abrindo, chefe.",
-    "Deixa comigo, chefe.",
-    "Um instante, chefe.",
-    "Ainda estou trabalhando nisso, chefe.",
-    "Só mais um instante, chefe. Ainda estou nessa tarefa.",
     "Cancelado, chefe.",
     "Tarefas canceladas, chefe.",
     "Tarefa cancelada, chefe.",
@@ -3820,14 +3830,10 @@ def _speak_impl(text, cfg=CFG, info=None):
                                             joined.append(gap)
                                         joined.append(s)
                                     tmp_full = os.path.join(TMP, "xtts_%d_%d_full.wav" % (os.getpid(), _tts_counter))
-                                    _joined = np.concatenate(joined)
-                                    if _tts_spoken_punct(clean, _joined, sr_last):
-                                        log("TTS: resposta completa falou pontuacao; nao vou guardar no cache")
-                                    else:
-                                        sf.write(tmp_full, _joined, sr_last)
-                                        shutil.copyfile(tmp_full, cached)
-                                        _tts_cache_mark_ok(cached)
-                                        os.remove(tmp_full)
+                                    sf.write(tmp_full, np.concatenate(joined), sr_last)
+                                    shutil.copyfile(tmp_full, cached)
+                                    _tts_cache_mark_ok(cached)
+                                    os.remove(tmp_full)
                                 except Exception:
                                     pass
 
