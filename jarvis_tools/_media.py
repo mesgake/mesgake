@@ -245,8 +245,9 @@ def generate_video(prompt, duration=2, width=704, height=512, seed=None, negativ
             if attempt == 0:
                 time.sleep(6)
     if "quota" in (last_err or "").lower() or "exceeded" in (last_err or "").lower():
-        return fail("A cota gratuita de GPU do Hugging Face para hoje acabou (ou esta na fila cheia). "
-                    "Tente mais tarde ou use generate_image + edit_video para montar um video com as fotos.")
+        return fail("A cota gratuita de GPU do Hugging Face (ZeroGPU) para hoje acabou: cada video pede ~120 s de GPU e a cota anonima e de ~2 min/dia (compartilhada entre os Spaces). "
+                    "Ela renova ~24 h depois do primeiro uso. Para aumentar, defina um token gratuito de conta Hugging Face em HF_TOKEN (~5 min/dia). "
+                    "Enquanto isso, use generate_image + video_from_images para montar um video local com as fotos (ilimitado) ou tente de novo mais tarde.")
     return fail("Nao consegui gerar o video agora (%s)." % (last_err or "sem resposta"))
 
 
