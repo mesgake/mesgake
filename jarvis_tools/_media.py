@@ -73,21 +73,26 @@ def _ffprobe_bin():
 @register("generate_image", {
     "type": "object",
     "properties": {
-        "prompt": {"type": "string", "description": "Descricao detalhada da imagem em portugues ou ingles."},
+        "prompt": {"type": "string", "description": "Descricao detalhada da imagem (estilo, luz, enquadramento, cenario), em portugues ou ingles."},
         "width": {"type": "integer", "minimum": 128, "maximum": 2048, "description": "Largura final em pixels (padrao 1024)."},
         "height": {"type": "integer", "minimum": 128, "maximum": 2048, "description": "Altura final em pixels (padrao 1024)."},
         "seed": {"type": "integer", "description": "Opcional: semente para variar/repetir a imagem."},
         "filename": {"type": "string", "description": "Opcional: nome do arquivo (sem pasta)."},
+        "model": {"type": "string", "description": "Modelo gratuito do Pollinations: 'flux' (padrao, bem melhor) ou 'sana'."},
     },
     "required": ["prompt"],
-}, "Gera uma imagem/foto a partir de um texto (IA gratuíta Pollinations, sem chave) e salva em Pictures\\Geradas (na pasta do usuario). "
+}, "Gera uma imagem/foto com IA gratuita (Pollinations Classic, modelo FLUX, sem chave) e salva em Pictures\\Geradas (na pasta do usuario). "
+   "A marca d'agua do canto e recortada e a imagem e ajustada para o tamanho pedido. Limite gratuito ~1 imagem a cada 45 s (a ferramenta espera e tenta de novo sozinha). "
    "Para mostrar a imagem no painel do Jarvis, inclua no final da resposta: [[MIDIA: caminho_do_arquivo | titulo curto]].")
-def generate_image(prompt, width=1024, height=1024, seed=None, filename=None):
+def generate_image(prompt, width=1024, height=1024, seed=None, filename=None, model="flux"):
     prompt = str(prompt or "").strip()
     if not prompt:
         return fail("Descreva a imagem que voce quer gerar.")
     if requests is None:
         return fail("Biblioteca requests indisponivel.")
+    model = str(model or "flux").strip().lower()
+    if model not in ("flux", "sana"):
+        model = "flux"
     try:
         width = int(width or 1024)
         height = int(height or 1024)
@@ -95,13 +100,13 @@ def generate_image(prompt, width=1024, height=1024, seed=None, filename=None):
         width, height = 1024, 1024
     width = max(128, min(2048, width))
     height = max(128, min(2048, height))
-    # Pollinations Classic grátis entrega ate 768x768; pedimos o encaixe e ampliamos localmente se preciso
+    # Pollinations Classic entrega ate 768 no maior lado; pedimos proporcional e ampliamos localmente
     req_w, req_h = width, height
-    if req_w > 768 or req_h > 768:
-        scale = min(1.0, 768.0 / float(max(req_w, req_h)))
-        req_w = max(128, int(req_w * scale))
-        req_h = max(128, int(req_h * scale))
-    params = {"width": req_w, "height": req_h, "nologo": "true"}
+    if max(req_w, req_h) > 768:
+        scale = 768.0 / float(max(req_w, req_h))
+        req_w = max(64, int(round(req_w * scale / 8.0)) * 8)
+        req_h = max(64, int(round(req_h * scale / 8.0)) * 8)
+    params = {"width": req_w, "height": req_h, "nologo": "true", "model": model}
     if seed is not None:
         try:
             params["seed"] = int(seed)
@@ -112,12 +117,17 @@ def generate_image(prompt, width=1024, height=1024, seed=None, filename=None):
     last_err = ""
     for attempt in range(3):
         try:
-            r = requests.get(url, params=params, timeout=90,
+            r = requests.get(url, params=params, timeout=120,
                              headers={"User-Agent": "Mozilla/5.0 JarvisMedia/1.0"})
             if r.status_code == 200 and r.content and len(r.content) > 1000:
                 data = r.content
                 break
             last_err = "HTTP %s" % r.status_code
+            if r.status_code == 402 or "FREE_LIMIT" in (r.text or ""):
+                last_err = "limite gratuito (1 imagem a cada ~45 s)"
+                if attempt < 2:
+                    time.sleep(46)
+                    continue
             if r.status_code in (429, 500, 502, 503, 504):
                 time.sleep(8 + attempt * 10)
                 continue
@@ -131,6 +141,23 @@ def generate_image(prompt, width=1024, height=1024, seed=None, filename=None):
         import io
         from PIL import Image
         im = Image.open(io.BytesIO(data)).convert("RGB")
+        # o Pollinations Classic poe a marca no canto inferior direito; recorta a faixa de baixo
+        w0, h0 = im.size
+        cut = int(h0 * 0.068)
+        if cut >= 12 and h0 - cut >= 64:
+            im = im.crop((0, 0, w0, h0 - cut))
+        # ajusta para a proporcao/tamanho pedidos sem distorcer (cobre e centraliza)
+        w1, h1 = im.size
+        ratio_t = width / float(height)
+        ratio_s = w1 / float(h1)
+        if ratio_s > ratio_t:
+            nw = max(1, int(round(h1 * ratio_t)))
+            left = (w1 - nw) // 2
+            im = im.crop((left, 0, left + nw, h1))
+        elif ratio_s < ratio_t:
+            nh = max(1, int(round(w1 / ratio_t)))
+            top = (h1 - nh) // 2
+            im = im.crop((0, top, w1, top + nh))
         if im.size != (width, height):
             im = im.resize((width, height), Image.LANCZOS)
         stem = (_slug(filename[:-4] if filename and filename.lower().endswith((".jpg", ".jpeg", ".png")) else filename)
@@ -142,7 +169,7 @@ def generate_image(prompt, width=1024, height=1024, seed=None, filename=None):
         return fail("Imagem recebida mas nao consegui salvar: %s" % e)
     return ok("Imagem gerada e salva em %s" % path,
               {"path": path, "width": width, "height": height, "prompt": prompt,
-               "provider": "pollinations (gratuito, sem chave)"})
+               "provider": "pollinations classic (gratuito, sem chave)", "model": model})
 
 
 # ---------------------------------------------------------------------------
@@ -221,6 +248,144 @@ def generate_video(prompt, duration=2, width=704, height=512, seed=None, negativ
         return fail("A cota gratuita de GPU do Hugging Face para hoje acabou (ou esta na fila cheia). "
                     "Tente mais tarde ou use generate_image + edit_video para montar um video com as fotos.")
     return fail("Nao consegui gerar o video agora (%s)." % (last_err or "sem resposta"))
+
+
+# ---------------------------------------------------------------------------
+# Montar VIDEO a partir de FOTOS (Ken Burns local com FFmpeg; ilimitado, sem GPU/nuvem)
+# ---------------------------------------------------------------------------
+@register("video_from_images", {
+    "type": "object",
+    "properties": {
+        "images": {"type": "array", "items": {"type": "string"}, "description": "Lista de caminhos de imagens (ou um unico caminho)."},
+        "output_path": {"type": "string", "description": "Opcional: caminho do MP4 final. Padrao: Videos\\Gerados\\<nome>_slideshow_<data>.mp4."},
+        "seconds_per_image": {"type": "number", "minimum": 0.5, "maximum": 15, "description": "Tempo de cada foto em segundos (padrao 2.5)."},
+        "aspect": {"type": "string", "description": "9:16, 16:9, 1:1, 4:5, 4:3 ou original (padrao 16:9)."},
+        "resolution": {"type": "string", "description": "1080p (padrao), 720p, 480p."},
+        "fps": {"type": "integer", "description": "FPS (padrao 30)."},
+        "motion": {"type": "string", "description": "'kenburns' (padrao, zoom suave), 'zoom_in', 'zoom_out' ou 'none'."},
+        "music": {"type": "string", "description": "Opcional: caminho de mp3/wav para trilha sonora em loop."},
+        "music_volume_db": {"type": "number", "description": "Volume da trilha em dB (padrao -18)."},
+        "title": {"type": "string", "description": "Opcional: nome usado no arquivo quando output_path nao for informado."},
+    },
+    "required": ["images"],
+}, "Monta um video MP4 local a partir de uma ou mais fotos, com movimento suave de camera (Ken Burns), corte para 9:16/16:9/1:1, "
+   "resolucao 1080p/720p, trilha sonora opcional. Funciona sempre (CPU/FFmpeg, sem GPU, sem cota, sem chave) - e a alternativa quando "
+   "generate_video estiver sem cota diaria. Salva em Videos\\Gerados (na pasta do usuario).")
+def video_from_images(images, output_path=None, seconds_per_image=2.5, aspect="16:9", resolution="1080p",
+                      fps=30, motion="kenburns", music=None, music_volume_db=-18.0, title="slideshow"):
+    ff = _ffmpeg_bin()
+    if not ff:
+        return fail("FFmpeg nao encontrado no Jarvis.")
+    if isinstance(images, str):
+        imgs = [images]
+    else:
+        imgs = list(images or [])
+    paths = []
+    for p in imgs:
+        p = os.path.abspath(os.path.expanduser(str(p or "").strip().strip('"')))
+        if p and os.path.isfile(p) and p.lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".bmp")):
+            paths.append(p)
+    if not paths:
+        return fail("Nenhuma imagem valida encontrada. Informe caminhos de .jpg/.jpeg/.png/.webp.")
+    try:
+        spi = max(0.5, min(15.0, float(seconds_per_image or 2.5)))
+    except Exception:
+        spi = 2.5
+    try:
+        fps = max(1, int(fps or 30))
+    except Exception:
+        fps = 30
+    aspect = str(aspect or "16:9").strip().lower().replace(" ", "")
+    base_h = 1080 if str(resolution).lower() in ("1080", "1080p", "fhd") else (720 if str(resolution).lower() in ("720", "720p", "hd") else 480)
+    ratio_map = {"9:16": (9, 16), "16:9": (16, 9), "1:1": (1, 1), "4:5": (4, 5), "4:3": (4, 3), "3:4": (3, 4), "21:9": (21, 9),
+                 "vertical": (9, 16), "horizontal": (16, 9), "quadrado": (1, 1)}
+    ra, rb = ratio_map.get(aspect, (16, 9))
+    if ra >= rb:
+        W = int(round(base_h * ra / float(rb)))
+        H = base_h
+    else:
+        H = int(round(base_h * rb / float(ra)))
+        W = base_h
+    W -= W % 2
+    H -= H % 2
+    motion = str(motion or "kenburns").strip().lower()
+    frames = max(2, int(round(spi * fps)))
+    temps = []
+    out_dir = VID_DIR
+    try:
+        if output_path:
+            out = os.path.abspath(os.path.expanduser(str(output_path).strip().strip('"')))
+            if not out.lower().endswith(".mp4"):
+                out += ".mp4"
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+        else:
+            out = _unique_path(out_dir, "%s_%s" % (_slug(title or "slideshow"), _now_tag()), ".mp4")
+        os.makedirs(_TMP, exist_ok=True)
+        clips = []
+        for idx, img in enumerate(paths):
+            clip = os.path.join(_TMP, "slide_%s_%d.mp4" % (_now_tag(), idx))
+            temps.append(clip)
+            # amplia antes para o zoom/pan nao mostrar bordas
+            pre = "scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,setsar=1" % (W * 2, H * 2, W * 2, H * 2)
+            if motion == "none":
+                vf = "%s,scale=%d:%d,fps=%d,format=yuv420p" % (pre, W, H, fps)
+            else:
+                if motion == "zoom_out":
+                    z = "max(1.14-0.14*on/%d,1.0)" % max(1, frames - 1)
+                elif motion == "zoom_in":
+                    z = "min(1.0+0.14*on/%d,1.2)" % max(1, frames - 1)
+                else:
+                    z = "min(1.0+0.14*on/%d,1.2)" % max(1, frames - 1)
+                vf = ("%s,zoompan=z='%s':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=%d:s=%dx%d:fps=%d,format=yuv420p"
+                      % (pre, z, frames, W, H, fps))
+            cmd = [ff, "-y", "-hide_banner", "-loglevel", "error", "-loop", "1", "-framerate", str(fps),
+                   "-t", "%.2f" % (spi + 0.2), "-i", img, "-vf", vf, "-frames:v", str(frames),
+                   "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p", "-an", clip]
+            code, o, e = _run(cmd, timeout=600)
+            if code != 0 or not os.path.exists(clip) or os.path.getsize(clip) < 500:
+                return fail("Falha ao preparar a imagem %d (%s): %s" % (idx + 1, os.path.basename(img), (e or o)[-250:]))
+            clips.append(clip)
+        lst = os.path.join(_TMP, "slides_%s.txt" % _now_tag())
+        temps.append(lst)
+        with open(lst, "w", encoding="utf-8") as f:
+            for c in clips:
+                f.write("file '%s'\n" % c.replace("\\", "/"))
+        use_music = None
+        if music:
+            mp = os.path.abspath(os.path.expanduser(str(music).strip().strip('"')))
+            if os.path.isfile(mp):
+                use_music = mp
+        if use_music:
+            cmd = [ff, "-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", lst,
+                   "-stream_loop", "-1", "-i", use_music, "-filter_complex",
+                   "[1:a]volume=%.1fdB[a]" % max(-60.0, min(20.0, float(music_volume_db or -18.0))),
+                   "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-b:a", "160k",
+                   "-shortest", "-movflags", "+faststart", out]
+        else:
+            cmd = [ff, "-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", lst,
+                   "-c", "copy", "-movflags", "+faststart", out]
+        code, o, e = _run(cmd, timeout=600)
+        if code != 0 or not os.path.exists(out):
+            return fail("Falha ao montar o video: %s" % ((e or o)[-300:]))
+        info = _probe(out) or {}
+        dur = None
+        try:
+            dur = round(float((info.get("format") or {}).get("duration")), 2)
+        except Exception:
+            pass
+        return ok("Video montado a partir das fotos e salvo em %s" % out,
+                  {"path": out, "width": W, "height": H, "fps": fps, "duration": dur,
+                   "images": len(paths), "seconds_per_image": spi, "motion": motion,
+                   "music": bool(use_music), "provider": "FFmpeg local (Ken Burns)"})
+    except Exception as e:
+        return fail("Erro ao montar video das fotos: %s" % e)
+    finally:
+        for p in temps:
+            try:
+                if p and os.path.exists(p):
+                    os.remove(p)
+            except Exception:
+                pass
 
 
 # ---------------------------------------------------------------------------
