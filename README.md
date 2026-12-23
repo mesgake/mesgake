@@ -10,9 +10,9 @@ Assistente pessoal de voz em **português do Brasil** que ouve seu microfone, en
 - **Voz natural (XTTS-v2 local)**: clonagem zero-shot com referência limpa (`models/xtts/ref_rogerio_clean.wav`), volume suave (sem estourar) e pausas ajustadas para leitura contínua. Reservas: Canora (pt-BR), Kokoro, Edge TTS e SAPI do Windows.
 - **Comandos locais (rápidos, sem gastar token)**: abrir/fechar apps e sites, volume, mídia (play/pause/próxima), janelas, mouse/teclado, print, cálculos, hora/data, timers/lembretes/notas, clima, leitura da tela, modo gamer.
 - **Cérebro na nuvem (opcional)**: OpenCode com agente `jarvis` para conversa, programação, automação e uso de ferramentas do PC (MCP `jarvis_tools`).
-- **IA local de reserva (opcional)**: Ollama (`qwen2.5:7b` por padrão) quando a nuvem não responde.
+- **IA local de reserva (opcional)**: Ollama (`qwen2.5:7b` por padrão) quando a nuvem não responde — só carrega o modelo na VRAM quando é usada de verdade e descarrega após ~15 s ocioso.
 - **Cérebro local aprendido**: respostas repetidas/parecidas podem ser respondidas do banco local (`brain.json`) sem custo.
-- **Visão da tela**: OCR local em português + SmolVLM para descrever o que está na tela.
+- **Visão da tela**: OCR local em português + SmolVLM para descrever o que está na tela (o SmolVLM sobe sob demanda e libera a VRAM após ~60 s sem uso).
 - **Painel flutuante (overlay)**: status, legendas ao vivo, mídia, botão **INTERROMPER** (também visível enquanto pensa/faz tarefa) e indicador de escuta.
 - **Cancelar a qualquer hora**: diga *“cancelar”*, *“cancelar tarefas”*, *“para tudo”*, *“aborta isso”* ou clique em **INTERROMPER** — ele mata a tarefa em andamento e descarta a fila. **Sem limite de tempo**: tarefas grandes só param quando você mandar (`opencode_timeout: 0`).
 - **Chat pelo CMD/terminal**: rode `chat_jarvis.bat` para conversar por texto com o Jarvis já em execução (ou `chat_jarvis.bat "que horas são"` para uma pergunta única). **A resposta sai só em texto** (sem voz, sem overlay e sem interferir no microfone), mas os pedidos são executados; `Ctrl+C` ou digitar `cancelar` cancela a tarefa em andamento sem fechar o assistente.
@@ -163,10 +163,12 @@ Edite `config.json` para ajustar o comportamento. Principais opções:
 | `whisper_small` / `whisper_device` | Modelo Whisper e dispositivo (`auto`/`cuda`/`cpu`) | `large-v3-turbo` / `auto` |
 | `opencode_enabled` / `opencode_models` | Usar OpenCode e lista de modelos (fallback em ordem) | habilitado |
 | `local_llm_enabled` / `local_llm_model` | Fallback local via Ollama | `qwen2.5:7b` |
+| `local_llm_keep_alive` | Tempo na VRAM após usar o Ollama (depois descarrega) | `15s` |
 | `brain_enabled` | Respostas aprendidas locais | `true` |
 | `morning_enabled` / `morning_city` | Bom dia (clima/notícias) e cidade | habilitado |
 | `game_mode_enabled` | Pausar Jarvis ao detectar jogo | `true` |
-| `vision_enabled` | Visão/OCR da tela | `true` |
+| `vision_enabled` | Visão/OCR da tela (SmolVLM sob demanda) | `true` |
+| `vision_preload` / `vision_idle_unload_seconds` | Pré-carregar visão / tempo ocioso até liberar VRAM | `false` / `60` |
 | `pc_control_enabled` | Controle do PC (mouse/teclado/janelas) | `true` |
 | `debug` | Logs detalhados em `logs/` | `true` |
 

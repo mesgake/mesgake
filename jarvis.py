@@ -61,6 +61,9 @@ DEFAULT_CONFIG = {
     "brain_max_entries": 2000,
     "echo_guard_seconds": 0.55,
     "vision_enabled": True,
+    "vision_preload": False,
+    "vision_idle_unload_seconds": 60,
+    "local_llm_keep_alive": "15s",
     "pc_control_enabled": True,
     "morning_enabled": True,
     "startup_greeting_enabled": True,
@@ -2649,6 +2652,7 @@ _vision_lock = threading.Lock()
 _vision_req_lock = threading.Lock()
 _vision_req_id = 0
 _vision_lines = queue.Queue()
+_vision_last_used = [0.0]   # ultimo uso da visao local (para descarregar da VRAM quando ociosa)
 
 
 def _vision_stop():
@@ -2758,6 +2762,7 @@ def _get_vision():
                     break
             if ready and ready.get("ready"):
                 _vision_ready = True
+                _vision_last_used[0] = time.time()
                 log("Visao local (SmolVLM) pronta em %.1fs (%s, worker pid=%d)" % (
                     time.time() - t0, ready.get("device"), p.pid))
                 return True
@@ -2778,6 +2783,7 @@ def vision_ask(image_path, question, max_new=90):
     if not _get_vision():
         raise RuntimeError("visao local nao carregada")
     with _vision_req_lock:
+        _vision_last_used[0] = time.time()
         p = _vision_proc
         if p is None or p.poll() is not None or not _vision_ready:
             _vision_worker_failed("worker parado")
@@ -2807,7 +2813,31 @@ def vision_ask(image_path, question, max_new=90):
             raise RuntimeError("visao local nao respondeu")
         if not msg.get("ok"):
             raise RuntimeError(msg.get("error", "erro na visao local"))
+        _vision_last_used[0] = time.time()
         return (msg.get("text") or "").strip()
+
+
+def _vision_idle_watch():
+    """Descarrega a visao local da VRAM depois de ficar ociosa (ela so ocupa GPU quando usada)."""
+    while True:
+        time.sleep(5.0)
+        try:
+            idle_for = float(CFG.get("vision_idle_unload_seconds", 60))
+            if idle_for <= 0:
+                continue
+            last = _vision_last_used[0]
+            if last <= 0.0 or time.time() - last < idle_for:
+                continue
+            with _vision_req_lock:
+                if time.time() - _vision_last_used[0] < idle_for:
+                    continue
+                p = _vision_proc
+                if p is not None and p.poll() is None and _vision_ready:
+                    log("Visao local ociosa por %.0fs; descarregando da VRAM" % (time.time() - last))
+                    _vision_stop()
+                    _vision_last_used[0] = 0.0
+        except Exception as e:
+            debug("vision idle watch erro: %s" % e)
 
 
 def ensure_pointer_overlay():
@@ -3154,7 +3184,7 @@ def llm_route(command):
         "model": CFG.get("local_llm_model", "qwen2.5:3b"),
         "stream": False,
         "format": "json",
-        "keep_alive": "30m",
+        "keep_alive": str(CFG.get("local_llm_keep_alive", "15s")),
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": command}],
         "options": {"num_predict": 140, "temperature": 0.0},
     }
@@ -3321,7 +3351,7 @@ def llm_extract_query(text):
     payload = {
         "model": CFG.get("local_llm_model", "qwen2.5:3b"),
         "stream": False,
-        "keep_alive": "30m",
+        "keep_alive": str(CFG.get("local_llm_keep_alive", "15s")),
         "messages": [
             {"role": "system", "content": "Você extrai o assunto de uma pesquisa a partir de um pedido falado em português. "
                                           "Responda somente com o termo de busca, sem aspas, sem explicações e sem pontuação."},
@@ -3342,7 +3372,7 @@ def local_llm_answer(command):
     payload = {
         "model": CFG.get("local_llm_model", "qwen2.5:3b"),
         "stream": False,
-        "keep_alive": "30m",
+        "keep_alive": str(CFG.get("local_llm_keep_alive", "15s")),
         "messages": [{"role": "system", "content": LOCAL_LLM_SYSTEM}]
                     + [m for u, a in _CONTEXT for m in
                        ([{"role": "user", "content": u}] if u else []) +
@@ -3361,19 +3391,20 @@ def local_llm_answer(command):
 
 
 def _ollama_ping_warm():
-    payload = {"model": CFG.get("local_llm_model", "qwen2.5:3b"), "stream": False, "keep_alive": "30m",
-               "messages": [{"role": "user", "content": "oi"}], "options": {"num_predict": 1}}
-    req = urllib.request.Request(LOCAL_LLM_URL, data=json.dumps(payload).encode("utf-8"),
-                                 headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=180):
-        pass
+    """Verifica se o Ollama esta rodando SEM carregar modelo nenhum na VRAM."""
+    req = urllib.request.Request("http://127.0.0.1:11434/api/version")
+    with urllib.request.urlopen(req, timeout=4) as r:
+        r.read(64)
 
 
 def _safe_llm_warm():
-    """Carrega o modelo local na memoria da GPU ao iniciar. Se o Ollama nao estiver rodando, tenta subir."""
+    """Deixa o Ollama pronto para uso sob demanda (sem carregar o modelo na GPU).
+
+    O modelo so entra na VRAM quando o Jarvis realmente usa a IA local e sai sozinho
+    depois de `local_llm_keep_alive` segundos sem uso (padrao 15s)."""
     try:
         _ollama_ping_warm()
-        log("LLM local pronto (modelo carregado)")
+        log("LLM local sob demanda (Ollama pronto, fora da VRAM)")
         return
     except Exception as e:
         debug("LLM local nao respondeu (%s); tentando iniciar o Ollama" % e)
@@ -3388,7 +3419,7 @@ def _safe_llm_warm():
             time.sleep(2)
             try:
                 _ollama_ping_warm()
-                log("Ollama iniciado pelo Jarvis; cerebro local pronto")
+                log("Ollama iniciado pelo Jarvis; IA local sob demanda (fora da VRAM)")
                 return
             except Exception:
                 continue
@@ -5793,7 +5824,10 @@ def main():
         threading.Thread(target=lambda: _safe_llm_warm(), daemon=True, name="llm-preload").start()
     threading.Thread(target=_warm_brain, daemon=True, name="brain-preload").start()
     if cfg.get("vision_enabled", True) and "--detect" not in args and "--say" not in args:
-        threading.Thread(target=_get_vision, daemon=True, name="vision-preload").start()
+        # visao local sob demanda: o worker (SmolVLM) so sobe quando for usada e descarrega da VRAM ocioso
+        threading.Thread(target=_vision_idle_watch, daemon=True, name="vision-idle").start()
+        if cfg.get("vision_preload", False):
+            threading.Thread(target=_get_vision, daemon=True, name="vision-preload").start()
     if "--detect" not in args:
         ensure_overlay()
         ensure_pointer_overlay()
