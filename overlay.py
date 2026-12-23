@@ -32,9 +32,9 @@ LOG_DIR = os.path.join(BASE, "logs")
 MEDIA_CACHE = os.path.join(BASE, "cache", "overlay_media")
 PORT = 50505
 
-W, H = 820, 604
-CARD_RECT = ((W - 580) // 2, 0, 580, 176)      # (120, 0, 580, 176)
-EXP_RECT = ((W - 780) // 2, 0, 780, 560)       # (20, 0, 780, 560)
+W, H = 920, 700
+CARD_RECT = ((W - 580) // 2, 0, 580, 176)
+EXP_RECT = ((W - 780) // 2, 0, 780, 560)
 LISTEN_W, LISTEN_H = 430, 50                   # barrinha discreta de escuta (palavra de ativacao)
 N_BARS = 72
 def _load_theme():
@@ -66,8 +66,8 @@ def olog(msg):
 
 try:
     from PySide6.QtCore import Qt, QTimer, QRectF, QPointF
-    from PySide6.QtGui import (QPainter, QColor, QFont, QFontMetrics, QPen, QPainterPath,
-                               QLinearGradient, QRadialGradient, QImage)
+    from PySide6.QtGui import (QPainter, QColor, QFont, QFontMetrics, QPen, QPainterPath, QBrush,
+                               QLinearGradient, QRadialGradient, QConicalGradient, QImage)
     from PySide6.QtWidgets import QApplication, QWidget
 except Exception as e:  # pragma: no cover
     olog("Falha ao importar PySide6: %s" % e)
@@ -127,7 +127,7 @@ def http_get_bytes(url, max_mb=30, timeout=15):
 
 
 class SpeakButton(QWidget):
-    """Botao flutuante INTERROMPER (clicavel) mostrado enquanto o Jarvis fala."""
+    """Botao flutuante INTERROMPER em vidro liquido (mesmo estilo do Dynamic Island)."""
 
     def __init__(self):
         super().__init__(None)
@@ -139,15 +139,14 @@ class SpeakButton(QWidget):
         self.hover = False
         self.pressed = False
         self.discreet = False
-        self.setFixedSize(124, 30)
+        self.setFixedSize(144, 40)
 
     def set_discreet(self, on):
-        """Modo discreto (enquanto pensa): pilula pequena e de baixo contraste."""
         on = bool(on)
         if on == self.discreet:
             return
         self.discreet = on
-        self.setFixedSize(98, 22) if on else self.setFixedSize(124, 30)
+        self.setFixedSize(116, 30) if on else self.setFixedSize(144, 40)
         self.update()
 
     def enterEvent(self, e):
@@ -178,32 +177,72 @@ class SpeakButton(QWidget):
     def paintEvent(self, e):
         p = QPainter(self)
         p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
-        r = QRectF(0.5, 0.5, self.width() - 1, self.height() - 1)
+        t = time.monotonic()
         d = self.discreet
+        w, h = self.width(), self.height()
+        m = 5.0
+        body = QRectF(m, m + (0 if not d else 1), w - 2 * m, h - 2 * m - (0 if not d else 2))
+        rad = body.height() / 2.0
+        pink = "#ff6487"
+        a = 1.0 if not d else 0.78
+        # halo suave (mais forte no hover)
+        halo = 0.42 + (0.30 if self.hover else 0.0) + (0.18 if self.pressed else 0.0)
+        for ew, al in ((4.0, 26), (2.0, 46), (1.0, 24)):
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(qcolor(pink, int(al * a * (1.0 + halo))), ew))
+            p.drawRoundedRect(body.adjusted(-ew * 0.35, -ew * 0.35, ew * 0.35, ew * 0.35), rad, rad)
+        # corpo de vidro escuro
         if self.pressed:
-            bg = qcolor("#d6f5ff", 248)
-        elif self.hover:
-            bg = qcolor("#14314f", 245)
+            p.setBrush(qcolor(LIME_SOFT, 248))
         else:
-            bg = qcolor("#08101c", 238)
-        p.setPen(QPen(qcolor(LIME, 230 if self.hover else (55 if d else 110)), 1.0))
-        p.setBrush(qcolor("#10233a", 240) if self.hover else
-                   (qcolor("#0a1322", 150) if d else qcolor("#0a1322", 215)))
-        p.drawRoundedRect(r, 10 if d else 13, 10 if d else 13)
+            g = QLinearGradient(body.x(), body.y(), body.x(), body.bottom())
+            g.setColorAt(0.0, qcolor("#161b2e" if self.hover else "#0d1324", int((250 if self.hover else 236) * a)))
+            g.setColorAt(0.55, qcolor("#0b0e1c" if self.hover else "#070b16", int((250 if self.hover else 232) * a)))
+            g.setColorAt(1.0, qcolor("#170d18" if self.hover else "#0b0710", int((250 if self.hover else 224) * a)))
+            p.setBrush(g)
+        if self.pressed:
+            pen = QPen(qcolor("#ffffff", 220), 1.0)
+        else:
+            bg = QLinearGradient(body.x(), body.y(), body.right(), body.bottom())
+            bg.setColorAt(0.0, qcolor(pink, int((245 if self.hover else (130 if d else 190)) * a)))
+            bg.setColorAt(0.5, qcolor("#ffd0dc", int((235 if self.hover else 80) * a)))
+            bg.setColorAt(1.0, qcolor(LIME, int((235 if self.hover else (100 if d else 165)) * a)))
+            pen = QPen(QBrush(bg), 1.15)
+        p.setPen(pen)
+        p.drawRoundedRect(body, rad, rad)
+        # linhas de vidro (topo)
+        if not self.pressed:
+            p.setPen(QPen(qcolor("#ffffff", int((42 if self.hover else 20) * a)), 1.0))
+            p.drawLine(QPointF(body.x() + rad, body.y() + 1.2), QPointF(body.right() - rad, body.y() + 1.2))
+        # icone: bolinha de stop com brilho
+        ix, iy = body.x() + (13 if not d else 12), body.center().y()
+        isz = 7.5 if not d else 6.0
+        if not self.pressed:
+            gg = QRadialGradient(QPointF(ix, iy), isz * 2.2)
+            gg.setColorAt(0.0, qcolor(pink, int((150 if self.hover else 80) * a)))
+            gg.setColorAt(1.0, qcolor(pink, 0))
+            p.setPen(Qt.NoPen)
+            p.setBrush(gg)
+            p.drawEllipse(QPointF(ix, iy), isz * 2.2, isz * 2.2)
         p.setPen(Qt.NoPen)
-        p.setBrush(qcolor(LIME, 235 if not d else 150))
-        ix, iy, isz = (9, 7, 7) if d else (13, 10, 9)
-        p.drawRoundedRect(QRectF(ix, iy, isz, isz), 2.0, 2.0)
-        f = QFont("Segoe UI", 7 if d else 8)
+        p.setBrush(qcolor("#041018" if self.pressed else (LIME_SOFT if self.hover else pink), int(245 * a)))
+        p.drawRoundedRect(QRectF(ix - isz / 2.0, iy - isz / 2.0, isz, isz), 2.3, 2.3)
+        # texto
+        f = QFont("Segoe UI Semibold", 8 if not d else 7)
+        f.setLetterSpacing(QFont.AbsoluteSpacing, 0.3)
         p.setFont(f)
-        p.setPen(qcolor("#eef6ff", 235 if self.hover else (135 if d else 200)))
-        tx = 21 if d else 28
-        p.drawText(QRectF(tx, 0, self.width() - tx - 4, self.height()), Qt.AlignVCenter | Qt.AlignLeft, "Interromper")
+        if self.pressed:
+            p.setPen(qcolor("#031019", 245))
+        else:
+            p.setPen(qcolor("#f7fbff", int((248 if self.hover else (150 if d else 226)) * a)))
+        tx = body.x() + (22 if not d else 20)
+        p.drawText(QRectF(tx, body.y(), body.width() - (tx - body.x()) - 6, body.height()),
+                   Qt.AlignVCenter | Qt.AlignLeft, "Interromper")
         p.end()
 
 
 class StopListenButton(QWidget):
-    """Botao PARAR da barrinha discreta de escuta: faz o Jarvis parar de escutar na hora."""
+    """Botao PARAR dentro da pill de escuta, em vidro liquido."""
 
     def __init__(self, on_click=None):
         super().__init__(None)
@@ -216,7 +255,7 @@ class StopListenButton(QWidget):
         self.hover = False
         self.pressed = False
         self.clicked = False
-        self.setFixedSize(70, 28)
+        self.setFixedSize(86, 34)
 
     def enterEvent(self, e):
         self.hover = True
@@ -251,23 +290,36 @@ class StopListenButton(QWidget):
     def paintEvent(self, e):
         p = QPainter(self)
         p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
-        r = QRectF(0.5, 0.5, self.width() - 1, self.height() - 1)
+        w, h = self.width(), self.height()
+        body = QRectF(5.0, 4.0, w - 10.0, h - 8.0)
+        rad = body.height() / 2.0
+        if self.hover:
+            for ew, al in ((4.0, 34), (2.0, 52)):
+                p.setBrush(Qt.NoBrush)
+                p.setPen(QPen(qcolor(LIME_SOFT, al), ew))
+                p.drawRoundedRect(body.adjusted(-ew * 0.35, -ew * 0.35, ew * 0.35, ew * 0.35), rad, rad)
         if self.pressed:
-            bg = qcolor("#d6f5ff", 248)
-        elif self.hover:
-            bg = qcolor("#14314f", 245)
+            p.setBrush(qcolor(LIME_SOFT, 245))
+            p.setPen(QPen(qcolor("#ffffff", 220), 1.0))
         else:
-            bg = qcolor("#08101c", 232)
-        p.setPen(QPen(qcolor(LIME, 230 if self.hover else 110), 1.0))
-        p.setBrush(qcolor("#10233a", 235) if self.hover else qcolor("#0a1322", 215))
-        p.drawRoundedRect(r, 13, 13)
+            g = QLinearGradient(body.x(), body.y(), body.x(), body.bottom())
+            g.setColorAt(0.0, qcolor("#121c30" if self.hover else "#0b1322", 235 if self.hover else 175))
+            g.setColorAt(1.0, qcolor("#060b14", 245 if self.hover else 200))
+            p.setBrush(g)
+            bg = QLinearGradient(body.x(), body.y(), body.right(), body.bottom())
+            bg.setColorAt(0.0, qcolor(LIME, 215 if self.hover else 115))
+            bg.setColorAt(1.0, qcolor("#a78bfa", 205 if self.hover else 95))
+            p.setPen(QPen(QBrush(bg), 1.0))
+        p.drawRoundedRect(body, rad, rad)
+        # icone de bloquinho de stop (quadradinho) + texto
         p.setPen(Qt.NoPen)
-        p.setBrush(qcolor(LIME, 235))
-        p.drawRoundedRect(QRectF(11, 9, 9, 9), 2.0, 2.0)
-        f = QFont("Segoe UI", 8)
+        p.setBrush(qcolor("#041018" if self.pressed else (LIME_SOFT if self.hover else LIME), 238))
+        p.drawRoundedRect(QRectF(body.x() + 13, body.center().y() - 3.2, 6.4, 6.4), 1.8, 1.8)
+        f = QFont("Segoe UI Semibold", 7.5)
+        f.setLetterSpacing(QFont.AbsoluteSpacing, 0.4)
         p.setFont(f)
-        p.setPen(qcolor("#eef6ff", 235 if self.hover else 200))
-        p.drawText(QRectF(26, 0, self.width() - 30, self.height()), Qt.AlignVCenter | Qt.AlignLeft, "Parar")
+        p.setPen(qcolor("#031019", 245) if self.pressed else qcolor("#eef7ff", 245 if self.hover else 210))
+        p.drawText(QRectF(body.x() + 25, body.y(), body.width() - 25, body.height()), Qt.AlignVCenter | Qt.AlignLeft, "Parar")
         p.end()
 
 
@@ -336,6 +388,19 @@ class Overlay(QWidget):
         self.thinking_show = False
         self.thinking_anim = 0.0
         self.user_level = 0.0
+
+        # --- Dynamic Island (morfose liquida / animacoes ao vivo ~60 fps) ---
+        self._i_w = 430.0
+        self._i_wv = 0.0
+        self._i_h = 58.0
+        self._i_hv = 0.0
+        self._media_cycle = 0.0
+        self._media_idx = 0
+        self._media_prev = None
+        self._media_fade = 1.0
+        self._cap_seen = ""
+        self._cap_t = 0.0
+        self._level_smooth = 0.0
 
         self._timer_interval = 16
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -682,56 +747,52 @@ class Overlay(QWidget):
     def tick(self):
         self.drain_socket()
         now = time.monotonic()
-        dt = min(0.1, max(0.0, now - self._last_tick))
+        dt = min(0.05, max(0.0, now - self._last_tick))
         self._last_tick = now
 
-        # linha de voz a 25 Hz, desenho a ~60 fps
-        consumed = False
+        # linha de voz a 25 Hz, desenho a 60 fps (PreciseTimer)
         self._lvl_acc += dt
         while self.pending and (self._lvl_acc >= 0.040 or len(self.pending) >= 4):
             if len(self.pending) < 4:
                 self._lvl_acc -= 0.040
             if not self.consume_level():
                 break
-            consumed = True
             if self._lvl_acc < 0.040 and len(self.pending) < 4:
                 break
         if self._lvl_acc > 0.12:
             self._lvl_acc = 0.0
 
-        # morfose compacto <-> info
+        # morfose info
         mt = 1.0 if self.info_mode else 0.0
-        speed = 4.2
+        speed = 4.6
         if self.mode_anim < mt:
             self.mode_anim = min(mt, self.mode_anim + speed * dt)
         elif self.mode_anim > mt:
             self.mode_anim = max(mt, self.mode_anim - speed * dt)
 
         # recolhe sozinho
-        linger = 6.0 if self.info_mode else 1.2
+        linger = 6.5 if self.info_mode else 1.6
         if self.expanded and not self.sticky and (now - self.last_activity) > linger:
             self.expanded = False
             self.pending.clear()
         target = 1.0 if self.expanded else 0.0
-        aspeed = 6.0 if target > self.anim else 5.0
+        aspeed = 6.5 if target > self.anim else 5.5
         if self.anim < target:
             self.anim = min(target, self.anim + aspeed * dt)
         elif self.anim > target:
             self.anim = max(target, self.anim - aspeed * dt)
 
-        # barrinha discreta de escuta (expande ao ouvir o nome / gravar / continuar conversa)
         if self.user_level > 0.0:
-            self.user_level = max(0.0, self.user_level - dt * 1.1)
-        want_listen = self.listen_show or (now < self.listen_linger_until)
+            self.user_level = max(0.0, self.user_level - dt * 1.15)
         ttarget = 1.0 if self.thinking_show else 0.0
-        tspeed = 8.0 if ttarget > self.thinking_anim else 6.5
+        tspeed = 9.0 if ttarget > self.thinking_anim else 7.0
         if self.thinking_anim < ttarget:
             self.thinking_anim = min(ttarget, self.thinking_anim + tspeed * dt)
         elif self.thinking_anim > ttarget:
             self.thinking_anim = max(ttarget, self.thinking_anim - tspeed * dt)
-
+        want_listen = self.listen_show or (now < self.listen_linger_until)
         ltarget = 1.0 if want_listen else 0.0
-        lspeed = 8.0 if ltarget > self.listen_anim else 6.5
+        lspeed = 9.0 if ltarget > self.listen_anim else 7.0
         if self.listen_anim < ltarget:
             self.listen_anim = min(ltarget, self.listen_anim + lspeed * dt)
         elif self.listen_anim > ltarget:
@@ -739,6 +800,52 @@ class Overlay(QWidget):
 
         visible = (self.expanded or self.anim > 0.001 or self.listen_anim > 0.001
                    or want_listen or self.thinking_anim > 0.001 or self.thinking_show)
+
+        # ---- alvo da pildora/card (Dynamic Island) ----
+        if self.anim > 0.01:
+            if self.info_mode:
+                tw, th = 860.0, (520.0 if self.media else 356.0)
+            else:
+                tw, th = 680.0, 176.0
+        elif self.thinking_anim > 0.01:
+            tw, th = 244.0, 58.0
+        elif self.listen_anim > 0.01:
+            tw, th = 470.0, 58.0
+        else:
+            tw, th = 430.0, 58.0
+        k, damp = 230.0, 23.0
+        self._i_wv += ((tw - self._i_w) * k - self._i_wv * damp) * dt
+        self._i_w += self._i_wv * dt
+        self._i_hv += ((th - self._i_h) * k - self._i_hv * damp) * dt
+        self._i_h += self._i_hv * dt
+        self._i_w = max(150.0, min(float(W) - 14.0, self._i_w))
+        self._i_h = max(48.0, min(float(H) - 12.0, self._i_h))
+
+        # carrossel de midia na info (troca a cada ~4.6 s com crossfade suave)
+        if self.info_mode and self.media_images:
+            self._media_cycle += dt
+            keys = sorted(self.media_images.keys())
+            if self._media_idx not in self.media_images:
+                self._media_idx = keys[0]
+                self._media_fade = 1.0
+            if len(keys) > 1 and self._media_cycle >= 4.6:
+                self._media_cycle = 0.0
+                try:
+                    pos = keys.index(self._media_idx)
+                except ValueError:
+                    pos = 0
+                self._media_prev = self.media_images.get(self._media_idx)
+                self._media_idx = keys[(pos + 1) % len(keys)]
+                self._media_fade = 0.0
+            if self._media_fade < 1.0:
+                self._media_fade = min(1.0, self._media_fade + dt / 0.55)
+
+        cap_now = self.cap_live or self.cap_jarvis or ""
+        if cap_now != self._cap_seen:
+            self._cap_seen = cap_now
+            self._cap_t = now
+        self._level_smooth = max(self.last_level, self._level_smooth * 0.86)
+
         if visible:
             if not self.isVisible():
                 self.show()
@@ -751,29 +858,21 @@ class Overlay(QWidget):
                 self.listen_anim = 0.0
                 self.update()
 
-        # timer adaptativo: 60 fps quando algo esta na tela; ~10 fps oculto (quase 0% de CPU)
+        # 60 fps quando visivel; ~10 fps oculto (quase 0% CPU)
         interval_ms = 16 if visible else 96
         if interval_ms != self._timer_interval:
             self._timer_interval = interval_ms
             self.timer.setInterval(interval_ms)
 
-        # botao INTERROMPER: aparece clicavel embaixo do painel enquanto o Jarvis fala OU pensa/faz tarefa
+        rx, ry, rw, rh, rr = self._island_rect()
+
+        # botao INTERROMPER: embaixo do card (falando) ou discretinho abaixo da capsula (pensando)
         self.btn_stop.set_discreet(self.state == "thinking")
         if self.state not in ("speaking", "thinking") and self.btn_stop.clicked:
             self.btn_stop.clicked = False
         if self.state in ("speaking", "thinking") and visible and not self.btn_stop.clicked:
-            if self.anim > 0.001:
-                # painel compacto/expandido visivel: botao logo abaixo dele
-                m = ease_in_out(self.mode_anim)
-                px = lerp(CARD_RECT[0], EXP_RECT[0], m)
-                pw = lerp(CARD_RECT[2], EXP_RECT[2], m)
-                ph = lerp(CARD_RECT[3], EXP_RECT[3], m)
-                gx = int(self.x() + px + pw - self.btn_stop.width())
-                gy = int(self.y() + ph + 8)
-            else:
-                # pensando (capsula pequena no topo, sem painel): botao discreto logo abaixo da capsula
-                gx = int(self.x() + (W - self.btn_stop.width()) / 2.0)
-                gy = int(self.y() + 3.0 + 40.0 + 7.0)
+            gx = int(self.x() + rx + (rw - self.btn_stop.width()) / 2.0)
+            gy = int(self.y() + ry + rh + 6)
             if self.btn_stop.pos().x() != gx or self.btn_stop.pos().y() != gy:
                 self.btn_stop.move(gx, gy)
             if not self.btn_stop.isVisible():
@@ -783,15 +882,14 @@ class Overlay(QWidget):
             if self.btn_stop.isVisible() and not self.btn_stop.pressed:
                 self.btn_stop.hide()
 
-        # botao PARAR da barrinha discreta de escuta
+        # botao PARAR dentro da pill de escuta (direita)
         listening = (self.listen_show and self.state in ("wake", "recording", "follow")
                      and self.listen_anim > 0.72 and self.anim < 0.05)
         if not listening and not self.btn_listen.pressed:
             self.btn_listen.clicked = False
         if listening and not self.btn_listen.clicked:
-            lx, ly, lw, lh, _le = self._listen_bar_rect()
-            gx = int(self.x() + lx + lw - self.btn_listen.width() - 11)
-            gy = int(self.y() + ly + (lh - self.btn_listen.height()) / 2.0)
+            gx = int(self.x() + rx + rw - self.btn_listen.width() - 14)
+            gy = int(self.y() + ry + (rh - self.btn_listen.height()) / 2.0)
             if self.btn_listen.pos().x() != gx or self.btn_listen.pos().y() != gy:
                 self.btn_listen.move(gx, gy)
             if not self.btn_listen.isVisible():
@@ -801,14 +899,22 @@ class Overlay(QWidget):
             if self.btn_listen.isVisible() and not self.btn_listen.pressed:
                 self.btn_listen.hide()
 
+    def _island_rect(self):
+        w = max(120.0, min(float(W) - 12.0, self._i_w))
+        h = max(48.0, min(float(H) - 10.0, self._i_h))
+        x = (W - w) / 2.0
+        y = 4.0
+        r = min(h / 2.0, 30.0)
+        return x, y, w, h, r
+
     def _mouse_over_listen_bar(self):
-        """O PARAR so aparece com o mouse sobre a barrinha (evita cancelar a escuta por clique acidental)."""
+        """O PARAR so aparece com o mouse sobre a pill (evita cancelar a escuta por clique acidental)."""
         from PySide6.QtGui import QCursor
         if not self.underMouse():
             return False
-        lx, ly, lw, lh, _le = self._listen_bar_rect()
+        rx, ry, rw, rh, _rr = self._island_rect()
         pos = self.mapFromGlobal(QCursor.pos())
-        return lx <= pos.x() <= lx + lw and ly <= pos.y() <= ly + lh
+        return rx <= pos.x() <= rx + rw and ry <= pos.y() <= ry + rh
 
     def _cancel_listen_ui(self):
         """Feedback imediato ao clicar em PARAR: recolhe a barrinha sem esperar o jarvis."""
@@ -819,65 +925,615 @@ class Overlay(QWidget):
 
     # ------------------------------------------------------------------ desenho
     def paintEvent(self, event):
-        if self.anim <= 0.001:
-            if self.thinking_anim > 0.001:
-                self._paint_thinking()
-            elif self.listen_anim > 0.001:
-                self._paint_listen()
+        if self.anim <= 0.001 and self.thinking_anim <= 0.001 and self.listen_anim <= 0.001:
             return
-        e = ease_out_cubic(self.anim)
-        m = ease_in_out(self.mode_anim)
         p = QPainter(self)
         p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing | QPainter.SmoothPixmapTransform)
-
-        cx0, cy0, cw0, ch0 = CARD_RECT
-        cx1, cy1, cw1, ch1 = EXP_RECT
-        x = lerp(cx0, cx1, m)
-        y = lerp(cy0, cy1, m)
-        w = lerp(cw0, cw1, m)
-        h = lerp(ch0, ch1, m)
-        radius = lerp(20.0, 24.0, m)
-
-        p.setOpacity(max(0.0, min(1.0, e * 1.25)))
-        # leve zoom de entrada
-        sc = 0.96 + 0.04 * e
-        p.save()
-        p.translate(x + w / 2.0, y + h / 2.0)
-        p.scale(sc, sc)
-        p.translate(-(x + w / 2.0), -(y + h / 2.0))
-
+        t = time.monotonic() - self._fps_t0
+        x, y, w, h, r = self._island_rect()
         rect = QRectF(x, y, w, h)
-        # brilho externo suave
-        p.setBrush(Qt.NoBrush)
-        for i, a in ((7, 10), (4, 18), (2, 28)):
-            p.setPen(QPen(qcolor(LIME, a), i * 2 + 1))
-            p.drawRoundedRect(rect.adjusted(-i, -i, i, i), radius + i, radius + i)
-        # fundo em vidro escuro
-        grad = QLinearGradient(x, y, x, y + h)
-        grad.setColorAt(0.0, qcolor("#101a2b", 250))
-        grad.setColorAt(0.45, qcolor("#08101c", 248))
-        grad.setColorAt(1.0, qcolor("#04070d", 250))
-        p.setPen(QPen(qcolor("#243750", 220), 1))
-        p.setBrush(grad)
-        p.drawRoundedRect(rect, radius, radius)
-        # linha de luz no topo
-        p.setPen(QPen(qcolor(LIME, int(70 + 60 * m)), 1.2))
-        p.drawLine(QPointF(x + radius, y + 1.2), QPointF(x + w - radius, y + 1.2))
+        if self.anim > 0.01 and self.anim >= max(self.thinking_anim, self.listen_anim):
+            a = max(0.0, min(1.0, self.anim * 1.15))
+            if self.info_mode:
+                self._paint_island_info(p, rect, t, a)
+            else:
+                self._paint_island_speaking(p, rect, t, a)
+        elif self.thinking_anim > 0.01:
+            self._paint_island_thinking(p, rect, t, max(0.0, min(1.0, self.thinking_anim * 1.15)))
+        elif self.listen_anim > 0.01:
+            self._paint_island_listen(p, rect, t, max(0.0, min(1.0, self.listen_anim * 1.15)))
+        p.end()
 
-        # conteudo com clip arredondado
+    # ================================================================== Dynamic Island
+    def _wrap_lines(self, text, font, max_w, max_lines):
+        fm = QFontMetrics(font)
+        words = str(text or "").split()
+        lines, cur = [], ""
+        i = 0
+        while i < len(words):
+            w0 = words[i]
+            test = (cur + " " + w0).strip()
+            if fm.horizontalAdvance(test) <= max_w:
+                cur = test
+                i += 1
+                continue
+            if cur:
+                lines.append(cur)
+                cur = ""
+                if len(lines) >= max_lines:
+                    break
+                continue
+            # palavra sozinha maior que a linha: corta na força
+            cut = w0
+            while len(cut) > 1 and fm.horizontalAdvance(cut + "…") > max_w:
+                cut = cut[:-1]
+            lines.append(cut + ("…" if len(cut) < len(w0) else ""))
+            i += 1
+            if len(lines) >= max_lines:
+                break
+        if cur:
+            if len(lines) < max_lines:
+                lines.append(cur)
+            else:
+                lines[-1] = fm.elidedText(lines[-1] + " " + cur, Qt.ElideRight, max_w)
+        if len(lines) == max_lines and i < len(words):
+            lines[-1] = fm.elidedText(lines[-1] + " …", Qt.ElideRight, max_w)
+        return lines[:max_lines]
+
+    def _island_shell(self, p, rect, t, a, mode="speak"):
+        x, y, w, h, r = rect.x(), rect.y(), rect.width(), rect.height(), min(rect.height() / 2.0, 30.0)
+        rr = QRectF(x, y, w, h)
+        # halos externos (profundidade)
+        p.setBrush(Qt.NoBrush)
+        glow = [(10, 7), (6, 11), (3, 17), (1.5, 26)]
+        for ew, al in glow:
+            p.setPen(QPen(qcolor(LIME, int(al * a)), ew))
+            p.drawRoundedRect(rr.adjusted(-ew, -ew, ew, ew), min(r + ew, h / 2.0 + ew), min(r + ew, h / 2.0 + ew))
+        # corpo de vidro escuro
+        grad = QLinearGradient(x, y, x, y + h)
+        grad.setColorAt(0.0, qcolor("#10182b", 250))
+        grad.setColorAt(0.48, qcolor("#070c18", 252))
+        grad.setColorAt(1.0, qcolor("#02040a", 252))
+        p.setPen(Qt.NoPen)
+        p.setBrush(grad)
+        p.drawRoundedRect(rr, r, r)
+
+        # conteudo interno com clip
         p.save()
         clip = QPainterPath()
-        clip.addRoundedRect(rect, radius, radius)
+        clip.addRoundedRect(rr, r, r)
         p.setClipPath(clip)
-        if m < 0.5:
-            p.setOpacity(p.opacity() * max(0.0, 1.0 - m * 2.0))
-            self._paint_compact(p, x, y, w, h, normal=True)
+        # aurora liquida (blobs coloridos se movendo)
+        blobs = ((LIME, 0.23, 0.62, 0.0, 72), ("#8b5cf6", 0.31, 0.60, 2.1, 58),
+                 ("#ff5fa2", 0.19, 0.52, 4.2, 40), ("#22d3ee", 0.17, 0.48, 5.7, 34))
+        for col, sp, radf, ph, al in blobs:
+            cx = x + w * (0.5 + 0.36 * math.sin(t * sp + ph))
+            cy = y + h * (0.5 + 0.34 * math.cos(t * sp * 0.83 + ph * 1.4))
+            rad = max(w, h) * radf * (0.88 + 0.12 * math.sin(t * 0.37 + ph))
+            g = QRadialGradient(QPointF(cx, cy), max(20.0, rad))
+            g.setColorAt(0.0, qcolor(col, int(al * a)))
+            g.setColorAt(0.45, qcolor(col, int(al * 0.38 * a)))
+            g.setColorAt(1.0, qcolor(col, 0))
+            p.setPen(Qt.NoPen)
+            p.setBrush(g)
+            p.drawRect(rr)
+        # micro particulas flutuantes
+        for i in range(20):
+            px = x + ((i * 73.17 + t * (5.0 + (i % 5) * 2.2)) % max(1.0, w))
+            py = y + (0.5 + 0.5 * math.sin(t * (0.45 + (i % 4) * 0.11) + i * 1.9)) * max(1.0, h - 12) + 6
+            al = int((16 + 26 * (0.5 + 0.5 * math.sin(t * 1.4 + i * 0.9))) * a)
+            p.setPen(Qt.NoPen)
+            p.setBrush(qcolor(LIME_SOFT, al))
+            p.drawEllipse(QPointF(px, py), 1.1, 1.1)
+        # brilho de vidro no topo
+        hl = QLinearGradient(x, y, x, y + min(h * 0.55, 70))
+        hl.setColorAt(0.0, qcolor("#ffffff", int(26 * a)))
+        hl.setColorAt(1.0, qcolor("#ffffff", 0))
+        p.setPen(Qt.NoPen)
+        p.setBrush(hl)
+        p.drawRoundedRect(QRectF(x + 1, y + 1, w - 2, min(h * 0.55, 70)), r, r)
+        p.restore()
+
+        # borda viva conica girando
+        cone = QConicalGradient(QPointF(x + w / 2.0, y + h / 2.0), (t * 46.0) % 360.0)
+        cone.setColorAt(0.0, qcolor(LIME, int(205 * a)))
+        cone.setColorAt(0.16, qcolor("#ffffff", int(88 * a)))
+        cone.setColorAt(0.34, qcolor("#8b5cf6", int(150 * a)))
+        cone.setColorAt(0.52, qcolor(LIME, int(42 * a)))
+        cone.setColorAt(0.74, qcolor("#ff5fa2", int(112 * a)))
+        cone.setColorAt(1.0, qcolor(LIME, int(205 * a)))
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QBrush(cone), 1.5))
+        p.drawRoundedRect(rr.adjusted(0.7, 0.7, -0.7, -0.7), max(2.0, r - 0.7), max(2.0, r - 0.7))
+        # linha de luz superior
+        p.setPen(QPen(qcolor("#ffffff", int(38 * a)), 1.0))
+        p.drawLine(QPointF(x + r, y + 1.4), QPointF(x + w - r, y + 1.4))
+
+    def _levels(self, n, t, energy=1.0):
+        vals = []
+        hv = [v for v, _w in list(self.hist)[-max(12, n * 2):]]
+        lvl = max(self.last_level, self._level_smooth)
+        for i in range(n):
+            base = 0.0
+            if hv:
+                base = hv[min(len(hv) - 1, int(i * len(hv) / float(n)))]
+            wave = 0.5 + 0.5 * math.sin(t * 7.0 - i * 0.62)
+            wave2 = 0.5 + 0.5 * math.sin(t * 3.1 + i * 0.33)
+            v = max(0.06, min(1.0, (base * 0.72 + lvl * 0.38 + 0.16 * wave + 0.06 * wave2) * energy))
+            vals.append(v)
+        return vals
+
+    def _draw_eq(self, p, x, y, w, h, vals, a, glow=True):
+        n = len(vals)
+        if n <= 0:
+            return
+        bw = max(2.4, min(4.4, w / float(n) * 0.55))
+        gap = (w - n * bw) / float(max(1, n - 1)) if n > 1 else 0.0
+        yc = y + h / 2.0
+        for i, v in enumerate(vals):
+            bh = max(2.4, (h * 0.5) * (v ** 0.85))
+            bx = x + i * (bw + gap) + bw / 2.0
+            col = LIME if i % 4 else "#a78bfa"
+            if glow:
+                pen = QPen(qcolor(col, int(46 * a)), bw + 4.0)
+                pen.setCapStyle(Qt.RoundCap)
+                p.setPen(pen)
+                p.drawLine(QPointF(bx, yc - bh), QPointF(bx, yc + bh))
+            pen = QPen(qcolor(col, int(238 * a)), bw)
+            pen.setCapStyle(Qt.RoundCap)
+            p.setPen(pen)
+            p.drawLine(QPointF(bx, yc - bh), QPointF(bx, yc + bh))
+
+    def _draw_orb_avatar(self, p, cx, cy, rr, t, a, energy=0.6):
+        p.setPen(Qt.NoPen)
+        for k, (f, al) in enumerate(((2.2, 16), (1.55, 30), (1.18, 55))):
+            g = QRadialGradient(QPointF(cx, cy), rr * f)
+            g.setColorAt(0.0, qcolor(LIME, int(al * a)))
+            g.setColorAt(0.55, qcolor(LIME, int(al * 0.35 * a)))
+            g.setColorAt(1.0, qcolor(LIME, 0))
+            p.setBrush(g)
+            p.drawEllipse(QPointF(cx, cy), rr * f, rr * f)
+        # anel giratorio
+        for k, (rad, span, spd, col, al) in enumerate(((1.18, 120, 65, LIME, 220), (1.18, 58, -42, "#a78bfa", 190),
+                                                        (1.42, 40, 95, "#ffffff", 110))):
+            pen = QPen(qcolor(col, int(al * a)), max(1.4, rr * 0.09))
+            pen.setCapStyle(Qt.RoundCap)
+            p.setPen(pen)
+            p.setBrush(Qt.NoBrush)
+            ang = (t * spd + k * 130) % 360.0
+            p.drawArc(QRectF(cx - rr * rad, cy - rr * rad, rr * rad * 2, rr * rad * 2), int(ang * 16), int(span * 16))
+        # nucleo de vidro
+        g = QRadialGradient(QPointF(cx - rr * 0.25, cy - rr * 0.3), rr * 1.4)
+        g.setColorAt(0.0, qcolor(LIME_SOFT, int(245 * a)))
+        g.setColorAt(0.45, qcolor(LIME, int(210 * a)))
+        g.setColorAt(1.0, qcolor("#0b2740", int(245 * a)))
+        p.setPen(QPen(qcolor(LIME_SOFT, int(120 * a)), 1.0))
+        p.setBrush(g)
+        p.drawEllipse(QPointF(cx, cy), rr * 0.78, rr * 0.78)
+        # pulso interno
+        pu = 0.5 + 0.5 * math.sin(t * 3.8)
+        p.setPen(Qt.NoPen)
+        p.setBrush(qcolor("#ffffff", int((120 + 90 * pu) * a)))
+        p.drawEllipse(QPointF(cx - rr * 0.18, cy - rr * 0.2), rr * (0.18 + 0.04 * pu), rr * (0.18 + 0.04 * pu))
+
+    def _paint_island_listen(self, p, rect, t, a):
+        self._island_shell(p, rect, t, a, "listen")
+        x, y, w, h = rect.x(), rect.y(), rect.width(), rect.height()
+        cy = y + h / 2.0
+        p.setOpacity(a)
+        self._draw_orb_avatar(p, x + 36, cy, 14.5, t, a, self.user_level)
+        state = self.state if self.state in ("wake", "recording", "follow") else "listening"
+        label = {"wake": "Estou ouvindo, chefe", "recording": "Pode falar, chefe",
+                 "follow": "Pode continuar, chefe"}.get(state, "Ouvindo...")
+        f0 = QFont("Segoe UI Semibold", 8)
+        f0.setLetterSpacing(QFont.AbsoluteSpacing, 2.3)
+        p.setFont(f0)
+        p.setPen(qcolor(LIME_SOFT, int(180 * a)))
+        p.drawText(QRectF(x + 62, y + 10, w - 180, 14), Qt.AlignVCenter | Qt.AlignLeft, "J.A.R.V.I.S")
+        f1 = QFont("Segoe UI Semibold", 11)
+        p.setFont(f1)
+        p.setPen(qcolor("#f2f8ff", int(245 * a)))
+        p.drawText(QRectF(x + 62, y + 24, w - 186, 24), Qt.AlignVCenter | Qt.AlignLeft, label)
+        # mini equalizador do microfone (reage a voz do usuario)
+        eq_w = 96.0
+        eq_x = x + w - 132.0 - eq_w
+        vals = []
+        for i in range(14):
+            lvl = min(1.0, 0.10 + self.user_level * 1.6)
+            wob = 0.5 + 0.5 * math.sin(t * 9.0 + i * 0.85)
+            vals.append(max(0.06, min(1.0, lvl * (0.45 + 0.55 * wob))))
+        self._draw_eq(p, eq_x, cy - 13, eq_w, 26, vals, a)
+        # brilho varredura
+        sx = x + ((t * 90.0) % (w + 160)) - 80
+        sweep = QLinearGradient(sx, y, sx + 80, y)
+        sweep.setColorAt(0.0, qcolor("#ffffff", 0))
+        sweep.setColorAt(0.5, qcolor("#ffffff", int(12 * a)))
+        sweep.setColorAt(1.0, qcolor("#ffffff", 0))
+        p.setPen(Qt.NoPen)
+        p.setBrush(sweep)
+        path = QPainterPath()
+        path.addRoundedRect(rect, min(h / 2.0, 30), min(h / 2.0, 30))
+        p.setClipPath(path)
+        p.drawRect(QRectF(x, y, w, h))
+        p.setClipping(False)
+        p.setOpacity(1.0)
+
+    def _paint_island_thinking(self, p, rect, t, a):
+        self._island_shell(p, rect, t, a, "think")
+        x, y, w, h = rect.x(), rect.y(), rect.width(), rect.height()
+        cy = y + h / 2.0
+        cy2 = y + h / 2.0
+        p.setOpacity(a)
+        # anel giratorio + tres pontos liquidos
+        rad = 14.0
+        cx = x + 36
+        for k, (rr, span, spd, col) in enumerate(((1.2, 120, 95, LIME), (1.2, 55, -65, "#a78bfa"))):
+            pen = QPen(qcolor(col, int(205 * a)), 2.0)
+            pen.setCapStyle(Qt.RoundCap)
+            p.setPen(pen)
+            p.setBrush(Qt.NoBrush)
+            ang = (t * spd + k * 140) % 360.0
+            p.drawArc(QRectF(cx - rad * rr, cy2 - rad * rr, rad * rr * 2, rad * rr * 2), int(ang * 16), int(span * 16))
+        p.setPen(Qt.NoPen)
+        p.setBrush(qcolor(LIME_SOFT, int(230 * a)))
+        p.drawEllipse(QPointF(cx, cy2), 4.2, 4.2)
+        for i in range(3):
+            ph = t * 5.4 - i * 0.9
+            pu = 0.5 + 0.5 * math.sin(ph)
+            dx = x + 76 + i * 17
+            dy = cy + math.sin(ph * 1.15) * 4.2 - 1.5
+            rg = 3.2 + 1.7 * pu
+            glow = QRadialGradient(QPointF(dx, dy), rg * 3.0)
+            glow.setColorAt(0.0, qcolor(LIME_SOFT, int(70 * pu * a)))
+            glow.setColorAt(1.0, qcolor(LIME, 0))
+            p.setPen(Qt.NoPen)
+            p.setBrush(glow)
+            p.drawEllipse(QPointF(dx, dy), rg * 3.0, rg * 3.0)
+            p.setBrush(qcolor(LIME_SOFT if i == 1 else LIME, int((120 + 130 * pu) * a)))
+            p.drawEllipse(QPointF(dx, dy), rg, rg)
+        # texto discreto
+        f = QFont("Segoe UI Semibold", 8)
+        f.setLetterSpacing(QFont.AbsoluteSpacing, 1.7)
+        p.setFont(f)
+        p.setPen(qcolor(LIME_SOFT, int(150 * a)))
+        p.drawText(QRectF(x + 134, y, w - 148, h), Qt.AlignVCenter | Qt.AlignLeft, "PENSANDO")
+        p.setOpacity(1.0)
+
+    def _paint_island_speaking(self, p, rect, t, a):
+        self._island_shell(p, rect, t, a, "speak")
+        x, y, w, h = rect.x(), rect.y(), rect.width(), rect.height()
+        p.setOpacity(a)
+        # avatar a esquerda
+        cy = y + h / 2.0 - 4
+        self._draw_orb_avatar(p, x + 76, cy, 42.0, t, a, self._level_smooth)
+        # header
+        f0 = QFont("Segoe UI Semibold", 8)
+        f0.setLetterSpacing(QFont.AbsoluteSpacing, 2.4)
+        p.setFont(f0)
+        p.setPen(qcolor(LIME_SOFT, int(205 * a)))
+        p.drawText(QRectF(x + 140, y + 18, 220, 16), Qt.AlignVCenter | Qt.AlignLeft, "J.A.R.V.I.S")
+        dot_a = 140 + int(105 * (0.5 + 0.5 * math.sin(t * 5.4)))
+        p.setPen(Qt.NoPen)
+        p.setBrush(qcolor(LIME, int(dot_a * a)))
+        p.drawEllipse(QPointF(x + 238, y + 26), 3.2, 3.2)
+        f1 = QFont("Segoe UI Semibold", 7)
+        f1.setLetterSpacing(QFont.AbsoluteSpacing, 1.5)
+        p.setFont(f1)
+        p.setPen(qcolor(LIME, int(220 * a)))
+        p.drawText(QRectF(x + 247, y + 18, 90, 16), Qt.AlignVCenter | Qt.AlignLeft, "AO VIVO")
+        # legenda ao vivo (2 linhas)
+        cap = (self.cap_live or self.cap_jarvis or "").strip()
+        f2 = QFont("Segoe UI Semibold", 13)
+        lines = self._wrap_lines(cap, f2, w - 312, 2)
+        age = time.monotonic() - self._cap_t
+        ca = min(1.0, age / 0.22)
+        p.setFont(f2)
+        p.setPen(qcolor("#f4f9ff", int(245 * a * ca)))
+        ty = y + 44
+        fm = QFontMetrics(f2)
+        lh = fm.height() + 3
+        for ln in lines:
+            p.drawText(QRectF(x + 140, ty, w - 312, lh), Qt.AlignVCenter | Qt.AlignLeft, ln)
+            ty += lh
+        if not lines:
+            p.setPen(qcolor(LIME_SOFT, int(160 * a)))
+            p.drawText(QRectF(x + 140, y + 44, w - 312, 24), Qt.AlignVCenter | Qt.AlignLeft, "...")
+        # equalizador a direita
+        eq_w = 116.0
+        eq_x = x + w - eq_w - 32
+        vals = self._levels(22, t, 1.0)
+        self._draw_eq(p, eq_x, y + 40, eq_w, 64, vals, a)
+        # rotulo pequeno abaixo do eq
+        f3 = QFont("Segoe UI Semibold", 7)
+        f3.setLetterSpacing(QFont.AbsoluteSpacing, 1.6)
+        p.setFont(f3)
+        p.setPen(qcolor(LIME_SOFT, int(115 * a)))
+        p.drawText(QRectF(eq_x, y + 108, eq_w, 14), Qt.AlignCenter, "VOZ  JARVIS")
+        # barra de progresso
+        pb_x, pb_y, pb_w = x + 140, y + h - 24, w - 182
+        p.setPen(Qt.NoPen)
+        p.setBrush(qcolor("#ffffff", int(22 * a)))
+        p.drawRoundedRect(QRectF(pb_x, pb_y, pb_w, 4), 2, 2)
+        prog = max(0.0, min(1.0, self.cap_progress))
+        if prog <= 0.001:
+            # indeterminada: brilho correndo
+            seg_w = 110.0
+            sx = pb_x + ((t * 170.0) % (pb_w + seg_w)) - seg_w
+            gx = QLinearGradient(sx, 0, sx + seg_w, 0)
+            gx.setColorAt(0.0, qcolor(LIME, 0))
+            gx.setColorAt(0.5, qcolor(LIME_SOFT, int(200 * a)))
+            gx.setColorAt(1.0, qcolor(LIME, 0))
+            p.setBrush(gx)
+            p.drawRoundedRect(QRectF(max(pb_x, sx), pb_y, min(seg_w, pb_x + pb_w - max(pb_x, sx)), 4), 2, 2)
         else:
-            p.setOpacity(p.opacity() * max(0.0, (m - 0.5) * 2.0))
-            self._paint_info(p, x, y, w, h)
+            gx = QLinearGradient(pb_x, 0, pb_x + pb_w, 0)
+            gx.setColorAt(0.0, qcolor(LIME, int(235 * a)))
+            gx.setColorAt(1.0, qcolor("#a78bfa", int(235 * a)))
+            p.setBrush(gx)
+            p.drawRoundedRect(QRectF(pb_x, pb_y, max(6.0, pb_w * prog), 4), 2, 2)
+        p.setOpacity(1.0)
+
+    def _draw_image_cover(self, p, img, target, r, zoom=1.0, dx=0.0, dy=0.0, opacity=1.0):
+        if img is None or img.isNull():
+            return
+        p.save()
+        clip = QPainterPath()
+        clip.addRoundedRect(target, r, r)
+        p.setClipPath(clip)
+        iw, ih = img.width(), img.height()
+        tw, th = target.width(), target.height()
+        if iw <= 0 or ih <= 0 or tw <= 1 or th <= 1:
+            p.restore()
+            return
+        scale = max(tw / iw, th / ih) * max(1.0, zoom)
+        sw = min(float(iw), tw / scale)
+        sh = min(float(ih), th / scale)
+        sx = max(0.0, min(iw - sw, (iw - sw) / 2.0 + dx * (iw - sw) / 2.0))
+        sy = max(0.0, min(ih - sh, (ih - sh) / 2.0 + dy * (ih - sh) / 2.0))
+        if opacity < 1.0:
+            p.setOpacity(p.opacity() * max(0.0, opacity))
+        p.drawImage(target, img, QRectF(sx, sy, sw, sh))
         p.restore()
-        p.restore()
-        p.end()
+
+    def _paint_island_info(self, p, rect, t, a):
+        self._island_shell(p, rect, t, a, "info")
+        x, y, w, h = rect.x(), rect.y(), rect.width(), rect.height()
+        p.setOpacity(a)
+        # cabecalho
+        self._draw_orb_avatar(p, x + 46, y + 36, 14.0, t, a, 0.5)
+        title = (self.info_title or self.cap_user or "J.A.R.V.I.S").strip()
+        f_title = QFont("Segoe UI Semibold", 11)
+        lines = self._wrap_lines(title, f_title, w - 280, 1)
+        p.setFont(f_title)
+        p.setPen(qcolor("#f4f9ff", int(242 * a)))
+        p.drawText(QRectF(x + 70, y + 17, w - 300, 20), Qt.AlignVCenter | Qt.AlignLeft, lines[0] if lines else "J.A.R.V.I.S")
+        f_sub = QFont("Segoe UI Semibold", 7)
+        f_sub.setLetterSpacing(QFont.AbsoluteSpacing, 1.7)
+        p.setFont(f_sub)
+        dot_a = 135 + int(110 * (0.5 + 0.5 * math.sin(t * 5.2)))
+        p.setPen(Qt.NoPen)
+        p.setBrush(qcolor(LIME, int(dot_a * a)))
+        p.drawEllipse(QPointF(x + 76, y + 47), 3.0, 3.0)
+        p.setPen(qcolor(LIME, int(215 * a)))
+        p.drawText(QRectF(x + 85, y + 38, 130, 16), Qt.AlignVCenter | Qt.AlignLeft, "AO VIVO")
+        p.setPen(qcolor(LIME_SOFT, int(105 * a)))
+        p.drawText(QRectF(x + 140, y + 38, 160, 16), Qt.AlignVCenter | Qt.AlignLeft, "J.A.R.V.I.S")
+        # hora a direita + mini equalizador
+        fh = QFont("Segoe UI Semibold", 10)
+        p.setFont(fh)
+        p.setPen(qcolor("#eaf6ff", int(215 * a)))
+        p.drawText(QRectF(x + w - 118, y + 18, 86, 20), Qt.AlignVCenter | Qt.AlignRight, time.strftime("%H:%M"))
+        p.drawText(QRectF(x + w - 118, y + 36, 86, 14), Qt.AlignVCenter | Qt.AlignRight, time.strftime("%d/%m"))
+        vals_h = self._levels(10, t, 0.85)
+        self._draw_eq(p, x + w - 232, y + 22, 92, 28, vals_h, a, glow=False)
+
+        if self.media:
+            # area de midia (hero)
+            mx, my, mw, mh = x + 26, y + 68, w - 52, 276
+            mrect = QRectF(mx, my, mw, mh)
+            # fundo placeholder premium
+            g0 = QLinearGradient(mx, my, mx + mw, my + mh)
+            g0.setColorAt(0.0, qcolor("#0b1a33", 235))
+            g0.setColorAt(0.5, qcolor("#101126", 240))
+            g0.setColorAt(1.0, qcolor("#05070f", 245))
+            p.setPen(Qt.NoPen)
+            p.setBrush(g0)
+            p.drawRoundedRect(mrect, 22, 22)
+            img = None
+            prev = None
+            if self.video_index >= 0 and self.video_frame is not None and not self.video_frame.isNull() and self.video_index == self._media_idx:
+                img = self.video_frame
+            elif self.media_images:
+                if self._media_idx not in self.media_images:
+                    self._media_idx = sorted(self.media_images.keys())[0]
+                img = self.media_images.get(self._media_idx)
+                if self._media_fade < 1.0:
+                    prev = self._media_prev
+            zoom = 1.045 + 0.035 * math.sin(t * 0.23)
+            dx = 0.32 * math.sin(t * 0.17)
+            if prev is not None:
+                self._draw_image_cover(p, prev, mrect, 22, zoom, dx, 0.15 * math.cos(t * 0.2), 1.0)
+            if img is not None:
+                op = 1.0 if prev is None else max(0.0, min(1.0, self._media_fade))
+                self._draw_image_cover(p, img, mrect, 22, zoom, dx, 0.15 * math.cos(t * 0.2), op)
+            else:
+                # placeholder animado enquanto carrega
+                cx, cyy = mrect.x() + mrect.width() / 2.0, mrect.y() + mrect.height() / 2.0
+                for k in range(3):
+                    rr = 26 + k * 20 + 6 * math.sin(t * 1.8 + k)
+                    pen = QPen(qcolor(LIME if k % 2 == 0 else "#a78bfa", int((130 - k * 30) * a)), 2.0)
+                    pen.setCapStyle(Qt.RoundCap)
+                    p.setPen(pen)
+                    p.setBrush(Qt.NoBrush)
+                    ang = (t * (60 + k * 35) * (1 if k % 2 == 0 else -1)) % 360
+                    p.drawArc(QRectF(cx - rr, cyy - rr, rr * 2, rr * 2), int(ang * 16), int((110 + k * 25) * 16))
+                f = QFont("Segoe UI Semibold", 10)
+                p.setFont(f)
+                p.setPen(qcolor(LIME_SOFT, int(170 * a)))
+                p.drawText(QRectF(mrect.x(), cyy + 46, mrect.width(), 24), Qt.AlignCenter, "Carregando mídia...")
+            # scrim inferior + titulo da midia
+            scrim = QLinearGradient(mx, my + mh - 96, mx, my + mh)
+            scrim.setColorAt(0.0, qcolor("#02040a", 0))
+            scrim.setColorAt(0.55, qcolor("#02040a", int(150 * a)))
+            scrim.setColorAt(1.0, qcolor("#02040a", int(225 * a)))
+            p.save()
+            clip = QPainterPath()
+            clip.addRoundedRect(mrect, 22, 22)
+            p.setClipPath(clip)
+            p.setPen(Qt.NoPen)
+            p.setBrush(scrim)
+            p.drawRect(QRectF(mx, my + mh - 96, mw, 96))
+            # varredura de brilho
+            swx = mx + ((t * 120.0) % (mw + 180)) - 90
+            sg = QLinearGradient(swx, my, swx + 110, my + mh)
+            sg.setColorAt(0.0, qcolor("#ffffff", 0))
+            sg.setColorAt(0.5, qcolor("#ffffff", int(14 * a)))
+            sg.setColorAt(1.0, qcolor("#ffffff", 0))
+            p.setBrush(sg)
+            p.drawRect(mrect)
+            p.restore()
+            # badge tipo (IMAGEM/VIDEO) + dots de carrossel
+            cur_item = self.media[0] if self.media and len(self.media) == 1 else None
+            idx_now = self._media_idx
+            kind = "VÍDEO" if (self.video_index >= 0 and idx_now == self.video_index) else "IMAGEM"
+            f_badge = QFont("Segoe UI Semibold", 7)
+            f_badge.setLetterSpacing(QFont.AbsoluteSpacing, 1.4)
+            p.setFont(f_badge)
+            fm_b = QFontMetrics(f_badge)
+            bw = fm_b.horizontalAdvance(kind) + 34
+            badge = QRectF(mx + 16, my + 16, bw, 24)
+            p.setPen(QPen(qcolor(LIME, int(120 * a)), 1.0))
+            p.setBrush(qcolor("#04070e", int(170 * a)))
+            p.drawRoundedRect(badge, 12, 12)
+            p.setPen(Qt.NoPen)
+            p.setBrush(qcolor(LIME, int(225 * a)))
+            p.drawEllipse(QPointF(badge.x() + 13, badge.y() + 12), 3.2, 3.2)
+            p.setPen(qcolor("#eef8ff", int(230 * a)))
+            p.drawText(badge.adjusted(21, 0, -4, 0), Qt.AlignVCenter | Qt.AlignLeft, kind)
+            # titulo da midia / legenda inferior
+            mtitle = ""
+            try:
+                if idx_now in self.media_images or idx_now < len(self.media):
+                    pass
+            except Exception:
+                pass
+            if self.media and isinstance(self.media[0], dict):
+                # titulo do item atual quando houver
+                item_idx = min(idx_now, len(self.media) - 1) if isinstance(idx_now, int) else 0
+                try:
+                    cur_item = self.media[item_idx]
+                    if isinstance(cur_item, dict):
+                        mtitle = str(cur_item.get("title") or "").strip()
+                except Exception:
+                    mtitle = ""
+            if not mtitle:
+                mtitle = title
+            f_mt = QFont("Segoe UI Semibold", 11)
+            mlines = self._wrap_lines(mtitle, f_mt, mw - 48, 1)
+            p.setFont(f_mt)
+            p.setPen(qcolor("#f5faff", int(238 * a)))
+            p.drawText(QRectF(mx + 18, my + mh - 38, mw - 130, 24), Qt.AlignVCenter | Qt.AlignLeft, mlines[0] if mlines else "")
+            # dots
+            n_dots = max(1, min(4, len(self.media_images) or len(self.media)))
+            if n_dots > 1:
+                dx0 = mx + mw - 18 - n_dots * 12 + 4
+                for k in range(n_dots):
+                    active = (k == (self._media_idx if isinstance(self._media_idx, int) else 0) % n_dots)
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(qcolor(LIME_SOFT if active else "#ffffff", int((230 if active else 90) * a)))
+                    p.drawRoundedRect(QRectF(dx0 + k * 12, my + mh - 27, 8 if active else 5, 4), 2, 2)
+            # borda luminosa da midia
+            cone2 = QConicalGradient(QPointF(mx + mw / 2.0, my + mh / 2.0), (t * 38.0) % 360.0)
+            cone2.setColorAt(0.0, qcolor(LIME, int(190 * a)))
+            cone2.setColorAt(0.3, qcolor("#ffffff", int(70 * a)))
+            cone2.setColorAt(0.6, qcolor("#a78bfa", int(150 * a)))
+            cone2.setColorAt(1.0, qcolor(LIME, int(190 * a)))
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(QBrush(cone2), 1.2))
+            p.drawRoundedRect(mrect.adjusted(0.6, 0.6, -0.6, -0.6), 21.6, 21.6)
+
+            # legenda ao vivo abaixo da midia
+            cap = (self.cap_live or self.info_text or self.cap_jarvis or "").strip()
+            f_cap = QFont("Segoe UI Semibold", 12)
+            clines = self._wrap_lines(cap, f_cap, w - 60, 2)
+            p.setFont(f_cap)
+            p.setPen(qcolor("#eef6ff", int(232 * a)))
+            cy_txt = my + mh + 16
+            fm_c = QFontMetrics(f_cap)
+            for ln in clines:
+                p.drawText(QRectF(x + 30, cy_txt, w - 60, fm_c.height() + 4), Qt.AlignVCenter | Qt.AlignLeft, ln)
+                cy_txt += fm_c.height() + 3
+            # rodape: waveform + progresso
+            fy = y + h - 30
+            vals_f = self._levels(46, t, 0.95)
+            self._draw_eq(p, x + 30, fy - 9, 300, 20, vals_f, a, glow=False)
+            pb_x, pb_w = x + 352, w - 352 - 32
+            p.setPen(Qt.NoPen)
+            p.setBrush(qcolor("#ffffff", int(24 * a)))
+            p.drawRoundedRect(QRectF(pb_x, fy - 2, pb_w, 4), 2, 2)
+            prog = max(0.0, min(1.0, self.cap_progress))
+            if prog <= 0.001:
+                seg_w = 120.0
+                sx = pb_x + ((t * 175.0) % (pb_w + seg_w)) - seg_w
+                gx = QLinearGradient(sx, 0, sx + seg_w, 0)
+                gx.setColorAt(0.0, qcolor(LIME, 0))
+                gx.setColorAt(0.5, qcolor(LIME_SOFT, int(205 * a)))
+                gx.setColorAt(1.0, qcolor(LIME, 0))
+                p.setBrush(gx)
+                x0 = max(pb_x, sx)
+                p.drawRoundedRect(QRectF(x0, fy - 2, max(4.0, min(seg_w, pb_x + pb_w - x0)), 4), 2, 2)
+            else:
+                gx = QLinearGradient(pb_x, 0, pb_x + pb_w, 0)
+                gx.setColorAt(0.0, qcolor(LIME, int(240 * a)))
+                gx.setColorAt(1.0, qcolor("#a78bfa", int(240 * a)))
+                p.setBrush(gx)
+                p.drawRoundedRect(QRectF(pb_x, fy - 2, max(6.0, pb_w * prog), 4), 2, 2)
+        else:
+            # info sem midia: texto grande com anel/orbe decorativo e animacoes
+            text = (self.info_text or self.cap_live or self.cap_jarvis or "").strip()
+            f_big = QFont("Segoe UI Semibold", 18)
+            lines = self._wrap_lines(text, f_big, w - 150, 4)
+            fm_b = QFontMetrics(f_big)
+            total_h = len(lines) * (fm_b.height() + 5)
+            ty = y + 74 + max(0.0, (190.0 - total_h) / 2.0)
+            p.setFont(f_big)
+            # barra de destaque a esquerda do texto
+            p.setPen(Qt.NoPen)
+            gb = QLinearGradient(x + 34, y + 68, x + 34, y + 268)
+            gb.setColorAt(0.0, qcolor(LIME, int(235 * a)))
+            gb.setColorAt(1.0, qcolor("#a78bfa", int(180 * a)))
+            p.setBrush(gb)
+            p.drawRoundedRect(QRectF(x + 32, y + 72, 4, 190), 2, 2)
+            p.setPen(qcolor("#f6fbff", int(242 * a)))
+            for ln in lines:
+                p.drawText(QRectF(x + 52, ty, w - 88, fm_b.height() + 4), Qt.AlignVCenter | Qt.AlignLeft, ln)
+                ty += fm_b.height() + 5
+            # waveform + progresso
+            fy = y + h - 38
+            vals_f = self._levels(40, t, 1.0)
+            self._draw_eq(p, x + 34, fy - 10, 320, 22, vals_f, a, glow=True)
+            pb_x, pb_w = x + 380, w - 380 - 34
+            p.setPen(Qt.NoPen)
+            p.setBrush(qcolor("#ffffff", int(24 * a)))
+            p.drawRoundedRect(QRectF(pb_x, fy, pb_w, 4), 2, 2)
+            prog = max(0.0, min(1.0, self.cap_progress))
+            if prog <= 0.001:
+                seg_w = 130.0
+                sx = pb_x + ((t * 180.0) % (pb_w + seg_w)) - seg_w
+                gx = QLinearGradient(sx, 0, sx + seg_w, 0)
+                gx.setColorAt(0.0, qcolor(LIME, 0))
+                gx.setColorAt(0.5, qcolor(LIME_SOFT, int(205 * a)))
+                gx.setColorAt(1.0, qcolor(LIME, 0))
+                p.setBrush(gx)
+                x0 = max(pb_x, sx)
+                p.drawRoundedRect(QRectF(x0, fy, max(4.0, min(seg_w, pb_x + pb_w - x0)), 4), 2, 2)
+            else:
+                gx = QLinearGradient(pb_x, 0, pb_x + pb_w, 0)
+                gx.setColorAt(0.0, qcolor(LIME, int(240 * a)))
+                gx.setColorAt(1.0, qcolor("#a78bfa", int(240 * a)))
+                p.setBrush(gx)
+                p.drawRoundedRect(QRectF(pb_x, fy, max(6.0, pb_w * prog), 4), 2, 2)
+        p.setOpacity(1.0)
 
     # ------------------------------------------------------------------ pensamento discreto
     def _paint_thinking(self):

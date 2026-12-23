@@ -79,13 +79,15 @@ def _ffprobe_bin():
         "seed": {"type": "integer", "description": "Opcional: semente para variar/repetir a imagem."},
         "filename": {"type": "string", "description": "Opcional: nome do arquivo (sem pasta)."},
         "model": {"type": "string", "description": "Modelo gratuito do Pollinations: 'flux' (padrao, bem melhor) ou 'sana'."},
+        "enhance": {"type": "boolean", "description": "Padrao true: traduz/expande o pedido para um prompt detalhado em ingles (muito melhor qualidade). Use false para manter o texto exato."},
     },
     "required": ["prompt"],
 }, "Gera uma imagem/foto com IA gratuita (Pollinations Classic, modelo FLUX, sem chave) e salva em Pictures\\Geradas (na pasta do usuario). "
    "A marca d'agua do canto e recortada e a imagem e ajustada para o tamanho pedido. Limite gratuito ~1 imagem a cada 45 s (a ferramenta espera e tenta de novo sozinha). "
    "Para mostrar a imagem no painel do Jarvis, inclua no final da resposta: [[MIDIA: caminho_do_arquivo | titulo curto]].")
-def generate_image(prompt, width=1024, height=1024, seed=None, filename=None, model="flux"):
-    prompt = str(prompt or "").strip()
+def generate_image(prompt, width=1024, height=1024, seed=None, filename=None, model="flux", enhance=True):
+    prompt_orig = str(prompt or "").strip()
+    prompt = prompt_orig
     if not prompt:
         return fail("Descreva a imagem que voce quer gerar.")
     if requests is None:
@@ -93,6 +95,35 @@ def generate_image(prompt, width=1024, height=1024, seed=None, filename=None, mo
     model = str(model or "flux").strip().lower()
     if model not in ("flux", "sana"):
         model = "flux"
+    # traduz o pedido para ingles (MyMemory gratis) e detalha o estilo para o FLUX render bem melhor
+    if enhance:
+        try:
+            _src = re.sub(r"\s+", " ", prompt_orig).strip()
+            _pt_hint = bool(re.search(r"[ãõáéíóúâêôçÃÕÁÉÍÓÚÂÊÔÇ]|\b(um|uma|de|da|do|com|no|na|para|por|que|correndo|dirigindo|fundo|praia|rua|casa|carro|gato|cachorro|menina|menino|mulher|homem)\b", _src.lower()))
+            if _pt_hint:
+                _r = requests.get("https://api.mymemory.translated.net/get",
+                                  params={"q": _src[:450], "langpair": "pt|en"}, timeout=20,
+                                  headers={"User-Agent": "Mozilla/5.0 JarvisMedia/1.0"})
+                if _r.status_code == 200:
+                    _j = _r.json() if _r.text else {}
+                    _t = (((_j.get("responseData") or {}).get("translatedText")) or "").strip()
+                    if _t and len(_t) >= 3 and _t.lower() != _src.lower():
+                        prompt = _t
+            if "motion blur" in prompt.lower():
+                prompt = re.sub(r"[,;]?\s*motion blur[^,;]*", "", prompt, flags=re.I).rstrip(" ,;")
+            _style = ("sharp focus, clear subject, vivid colors, cinematic lighting, professional composition, "
+                      "high resolution")
+            _low = prompt.lower()
+            if "sharp focus" not in _low and "cinematic lighting" not in _low:
+                prompt = prompt.rstrip(" .,") + ", " + _style
+        except Exception:
+            pass
+        if prompt == prompt_orig:
+            prompt = prompt_orig.rstrip(" .,")
+            if "motion blur" in prompt.lower():
+                prompt = re.sub(r"[,;]?\s*motion blur[^,;]*", "", prompt, flags=re.I).rstrip(" ,;")
+            prompt = prompt + (", sharp focus, clear subject, vivid colors, cinematic lighting, "
+                               "professional composition, high resolution")
     try:
         width = int(width or 1024)
         height = int(height or 1024)
@@ -106,12 +137,32 @@ def generate_image(prompt, width=1024, height=1024, seed=None, filename=None, mo
         scale = 768.0 / float(max(req_w, req_h))
         req_w = max(64, int(round(req_w * scale / 8.0)) * 8)
         req_h = max(64, int(round(req_h * scale / 8.0)) * 8)
+    # limpa termos que fazem o gerador borrar a cena e reforca foco/nitidez
+    try:
+        _bad = (r"\b(motion blur|blurred|blurry|blur|panning|speed lines?|light trails?|streaks?|"
+                r"fast[- ]moving|speeding|racing at high speed|dynamic action shot|action shot)\b")
+        prompt = re.sub(_bad, "", prompt, flags=re.I)
+        prompt = re.sub(r"\s*,\s*,+", ", ", prompt)
+        prompt = re.sub(r"\s{2,}", " ", prompt).strip(" ,;.")
+        if enhance:
+            _tail = ("sharp focus, crisp details, frozen clear moment, entire main subject clearly visible, "
+                     "vivid colors, cinematic lighting, professional composition, high resolution")
+            if "sharp focus" not in prompt.lower():
+                prompt = prompt.rstrip(" .,") + ", " + _tail
+    except Exception:
+        pass
     params = {"width": req_w, "height": req_h, "nologo": "true", "model": model}
     if seed is not None:
         try:
             params["seed"] = int(seed)
+            _random_seed = False
         except Exception:
-            pass
+            _random_seed = True
+    else:
+        _random_seed = True
+    if _random_seed:
+        import random
+        params["seed"] = random.randint(1, 2147483646)
     url = "https://image.pollinations.ai/prompt/" + urllib.parse.quote(prompt, safe="")
     data = None
     last_err = ""
@@ -126,7 +177,15 @@ def generate_image(prompt, width=1024, height=1024, seed=None, filename=None, mo
             if r.status_code == 402 or "FREE_LIMIT" in (r.text or ""):
                 last_err = "limite gratuito (1 imagem a cada ~45 s)"
                 if attempt < 2:
-                    time.sleep(46)
+                    _wait = 46
+                    try:
+                        import re as _re
+                        _m = _re.search(r"Retry after\s+(\d+)", r.text or "")
+                        if _m:
+                            _wait = min(70, int(_m.group(1)) + 2)
+                    except Exception:
+                        pass
+                    time.sleep(_wait)
                     continue
             if r.status_code in (429, 500, 502, 503, 504):
                 time.sleep(8 + attempt * 10)
@@ -160,15 +219,17 @@ def generate_image(prompt, width=1024, height=1024, seed=None, filename=None, mo
             im = im.crop((0, top, w1, top + nh))
         if im.size != (width, height):
             im = im.resize((width, height), Image.LANCZOS)
-        stem = (_slug(filename[:-4] if filename and filename.lower().endswith((".jpg", ".jpeg", ".png")) else filename)
-                if filename else _slug(prompt))
+        stem = _slug(prompt_orig)
         ext = ".png" if (filename or "").lower().endswith(".png") else ".jpg"
+        if filename:
+            stem = _slug(filename[:-4] if filename.lower().endswith((".jpg", ".jpeg", ".png")) else filename)
         path = _unique_path(IMG_DIR, "%s_%s" % (stem, _now_tag()), ext)
         im.save(path, "PNG" if ext == ".png" else "JPEG", quality=92)
     except Exception as e:
         return fail("Imagem recebida mas nao consegui salvar: %s" % e)
     return ok("Imagem gerada e salva em %s" % path,
-              {"path": path, "width": width, "height": height, "prompt": prompt,
+              {"path": path, "width": width, "height": height, "prompt": prompt_orig,
+               "enhanced_prompt": prompt if prompt != prompt_orig else None,
                "provider": "pollinations classic (gratuito, sem chave)", "model": model})
 
 
