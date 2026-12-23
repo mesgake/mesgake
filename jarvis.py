@@ -75,6 +75,7 @@ DEFAULT_CONFIG = {
     "debug": False,
     "opencode_timeout": 0,
     "opencode_only_free": True,
+    "opencode_free_prefixes": ["nim/"],
     "opencode_screen_skip_prefixes": ["nim/"],
     "opencode_info_prefixes": ["opencode/"],
     "max_chefe_per_speech": 1,
@@ -4007,6 +4008,7 @@ def cancel_opencode():
 
 _OC_QUOTA = object()
 _OC_QUOTA_UNTIL = [0.0]
+_OC_MODEL_QUOTA_UNTIL = {}   # modelo -> timestamp ate quando fica em cooldown por limite gratis (429)
 _QUOTA_RE = re.compile(
     r"freelimitgoactiveerror|free usage limit|go-active|status\W{0,4}(402|429)|\b(402|429)\b|"
     r"quota|insufficient|credit|credito|crédito|balance|saldo|billing|rate.?limit|usage.?limit|"
@@ -4033,14 +4035,25 @@ def _mark_oc_quota():
     log("OpenCode sem credito: IA local assume por %d min" % int(mins))
 
 
-def _oc_filter_free(models):
-    """Com opencode_only_free (padrao), usa somente modelos marcados como gratuitos (-free).
+def _oc_model_is_free(model):
+    """Modelo permitido no modo opencode_only_free: OpenCode *-free ou prefixos extras
+    declarados em opencode_free_prefixes (padrao: nim/, que usa a chave gratuita da NVIDIA)."""
+    m = str(model or "").strip().lower()
+    if m.endswith("-free"):
+        return True
+    prefixes = CFG.get("opencode_free_prefixes")
+    if prefixes is None:
+        prefixes = ["nim/"]
+    return any(m.startswith(str(p).strip().lower()) for p in prefixes if str(p).strip())
 
-    Assim o Jarvis nunca gasta tokens/créditos da conta OpenCode nem chaves pagas:
-    qualquer outro modelo da lista e ignorado e a IA local assume se nao houver free."""
+
+def _oc_filter_free(models):
+    """Com opencode_only_free (padrao), usa somente planos gratuitos: modelos -free do OpenCode
+    e os prefixos liberados (NIM/NVIDIA com chave gratuita). Qualquer modelo pago do OpenCode
+    e ignorado, entao o Jarvis nunca gasta tokens/créditos da conta OpenCode."""
     if not CFG.get("opencode_only_free", True):
         return models
-    free = [m for m in models if str(m).strip().lower().endswith("-free")]
+    free = [m for m in models if _oc_model_is_free(m)]
     dropped = [m for m in models if m not in free]
     if dropped:
         log("OpenCode: ignorando modelos fora dos planos gratis: %s" % ", ".join(dropped))
@@ -4049,9 +4062,13 @@ def _oc_filter_free(models):
 
 def _oc_order_models(command):
     """Pedidos de informacao/midia vao primeiro aos modelos com visao (OpenCode free);
-    comandos gerais seguem a ordem normal da lista (somente planos gratis por padrao)."""
+    comandos gerais seguem a ordem normal da lista (somente planos gratis por padrao).
+    Modelos em cooldown por limite gratis (429) sao pulados ate o cooldown acabar."""
     models = list(CFG.get("opencode_models") or [CFG.get("opencode_model") or "opencode/deepseek-v4.1-flash-free"])
     models = _oc_filter_free(models)
+    now = time.time()
+    ready = [m for m in models if _OC_MODEL_QUOTA_UNTIL.get(m, 0.0) <= now]
+    models = ready
     if not looks_like_info(command):
         return models
     prefixes = CFG.get("opencode_info_prefixes")
@@ -4069,8 +4086,10 @@ def run_opencode(command, retry=True):
     models = _oc_order_models(command)
     saw_quota = False
     saw_fail = False
+    non_quota_fail = False
     if CFG.get("force_no_cloud", False):
         models = []
+    quota_mins = float(CFG.get("opencode_quota_cooldown_minutes", 30))
     for model in models:
         if _CANCEL_TASK_FLAG or _oc_cancel_flag:
             log("OpenCode interrompido antes de tentar %s" % model)
@@ -4078,16 +4097,18 @@ def run_opencode(command, retry=True):
         res = _run_opencode_model(command, model, retry)
         if res is _OC_QUOTA:
             saw_quota = True
+            _OC_MODEL_QUOTA_UNTIL[model] = time.time() + quota_mins * 60.0
             log("OpenCode sem credito no modelo %s, tentando o proximo" % model)
             continue
         if res is not _OC_FAIL:
             return res
         saw_fail = True
+        non_quota_fail = True
         log("OpenCode falhou no modelo %s, tentando o proximo" % model)
     if _CANCEL_TASK_FLAG or _oc_cancel_flag:
         return "Tarefa cancelada, chefe."
-    # nenhum modelo devolveu texto: a nuvem esta inutil agora
-    if saw_quota:
+    # nenhum modelo devolveu texto: so pausa a nuvem inteira se todos falharam por limite gratis
+    if saw_quota and not non_quota_fail:
         _mark_oc_quota()
     # sem credito (ou OpenCode falhou sem texto): a IA local recebe o pedido e executa a acao
     if CFG.get("local_llm_enabled", True):
@@ -4115,9 +4136,9 @@ def run_opencode(command, retry=True):
                 return ans
         except Exception as e:
             log("IA local indisponivel no fallback (%s)" % e)
-    if saw_fail and not saw_quota:
+    if saw_fail and (non_quota_fail or not saw_quota):
         return "Desculpe, chefe, não consegui processar isso agora."
-    return "Estou sem crédito em todos os modelos do OpenCode e a IA local não respondeu, chefe."
+    return "Estou sem crédito nos modelos grátis do OpenCode/NVIDIA e a IA local não respondeu, chefe."
 
 
 _OC_FAIL = object()
