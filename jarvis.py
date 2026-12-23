@@ -3366,23 +3366,28 @@ def click_on_screen(alvo):
 
 
 _FAST_LOCAL_VERBS_RE = re.compile(
-    r"\b(toca|tocar|coloca|colocar|poe|bota|botar|da|play|pausa|pausar|continua|continuar|retoma|retomar|"
+    r"\b(toca|tocar|coloca|colocar|poe|bota|botar|play|pausa|pausar|continua|continuar|retoma|retomar|"
     r"proxima|proximo|anterior|volta|voltar|abre|abrir|fecha|fechar|inicia|iniciar|entra|entrar|"
     r"assiste|assistir|aumenta|aumentar|sobe|subir|abaixa|abaixar|diminui|diminuir|baixa|baixar|"
     r"silencia|silenciar|mudo|muta|mutar|maximiza|maximizar|minimiza|minimizar|"
-    r"deixa|deixe|deixar|move|mover|passa|passar|leva|levar|joga|jogar|manda|mandar)\b")
+    r"deixa|deixe|deixar|move|mover|passa|passar|leva|levar|joga|jogar|manda|mandar|"
+    r"pesquisa|pesquisar|procura|procurar|busca|buscar)\b")
 _FAST_LOCAL_BLOCK_RE = re.compile(
     r"\b(arquivos?|pastas?|codigos?|programa|programar|scripts?|python|terminal|prompt|projetos?|"
     r"repositorios?|edita|editar|escreve|escrever|cria|criar|apaga|apagar|deleta|deletar|instala|instalar|"
     r"desinstala|desinstalar|configura|configurar|mexe|mexer|modifica|modificar|compila|compilar|"
-    r"git|html|css|javascript|node|banco de dados|planilha|documento|pdf)\b")
+    r"git|html|css|javascript|node|banco de dados|planilha|documento|pdf|jogos?|melhora|melhorar|"
+    r"moderna|moderno|corrige|corrigir|conserta|consertar|arruma|arrumar|muda|mudar|altera|alterar|"
+    r"implementa|implementar|desenvolve|desenvolver|adiciona|adicionar|remove|remover|refaz|refazer|"
+    r"funciona|funcionar|explica|explicar|lembra|lembrar|entende|entender|pergunta|perguntei|"
+    r"responde|responder|significa|porque|por que|como|quando|qual|quais|quem|onde|quanto)\b")
 _FAST_LOCAL_ACTIONS = {"tocar", "spotify", "pausar", "proxima", "anterior", "abrir_app", "fechar_app",
                        "pesquisar", "tela_cheia_video", "navegador", "volume", "sequencia", "mensagem",
-                       "ferramenta", "mover_monitor"}
+                       "mover_monitor"}
 
 
 def _fast_local_candidate(n):
-    """Pedido com cara de acao simples do PC (musica, abrir app/site, volume...) — pode ir pelo roteador local."""
+    """Pedido com cara de acao simples do PC (musica, abrir app/site, volume...) - pode ir pelo roteador local."""
     if not n:
         return False
     if _FAST_LOCAL_BLOCK_RE.search(n):
@@ -3390,8 +3395,35 @@ def _fast_local_candidate(n):
     return bool(_FAST_LOCAL_VERBS_RE.search(n))
 
 
-def _is_fast_local_action(act):
-    """So aceita acoes locais simples (nunca respostas conversacionais nem sequencias com acoes pesadas)."""
+def _fast_action_ok(a, n):
+    """Confere se uma acao local faz sentido para o comando (evita o roteador local 'roubar'
+    perguntas/tarefas complexas e responder coisa fora do assunto)."""
+    n = n or ""
+    if a in ("tocar", "spotify"):
+        return bool(re.search(r"\b(toca|tocar|coloca|colocar|poe|bota|play|curte|curtir|spotify|musica|playlist)\b", n))
+    if a in ("pausar", "proxima", "anterior"):
+        return bool(re.search(r"\b(pausa|pausar|para|parar|proxima|proximo|anterior|volta|voltar|pula|pular)\b", n))
+    if a in ("abrir_app", "fechar_app"):
+        return bool(re.search(r"\b(abre|abrir|fecha|fechar|inicia|iniciar|entra|entrar)\b", n))
+    if a == "navegador":
+        return bool(re.search(r"\b(assistir|assiste|video|videos|episodio|anime|filme|serie|youtube|navegador)\b", n))
+    if a == "pesquisar":
+        return bool(re.search(r"\b(pesquis\w*|procur\w*|busc\w*)\b", n))
+    if a == "mover_monitor":
+        return "monitor" in n and bool(re.search(
+            r"\b(coloca|colocar|move|mover|manda|mandar|passa|passar|leva|levar|joga|jogar|deixa|deixar|deixe|poe|bota)\b", n))
+    if a == "volume":
+        return bool(re.search(r"\b(volume|mudo|muta|mutar|silencia|silenciar)\b", n))
+    if a == "tela_cheia_video":
+        return ("tela cheia" in n or "fullscreen" in n) and "jogo" not in n
+    if a == "mensagem":
+        return bool(re.search(r"\b(mensagem|whatsapp|telegram|discord)\b", n))
+    return False
+
+
+def _is_fast_local_action(act, n=None):
+    """So aceita acoes locais simples e coerentes com o comando (nunca respostas conversacionais,
+    ferramentas de notas/timer nem sequencias com acoes pesadas)."""
     if not isinstance(act, dict):
         return False
     a = act.get("acao")
@@ -3405,6 +3437,11 @@ def _is_fast_local_action(act):
             sa = s.get("acao")
             if sa not in _FAST_LOCAL_ACTIONS or sa == "sequencia":
                 return False
+            if n is not None and not _fast_action_ok(sa, n):
+                return False
+        return True
+    if n is not None and not _fast_action_ok(a, n):
+        return False
     return True
 
 
@@ -5272,7 +5309,7 @@ class Engine:
                 fast_act = llm_route(command)
             except Exception as e:
                 log("Roteador local (atalho) falhou: %s" % e)
-            if fast_act and _is_fast_local_action(fast_act):
+            if fast_act and _is_fast_local_action(fast_act, n_cmd):
                 log("Acao local rapida: %s" % fast_act.get("acao"))
                 try:
                     if (fast_act.get("acao") == "abrir_app"
