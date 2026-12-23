@@ -3210,6 +3210,7 @@ ROUTER_SYSTEM = (
     '{"acao":"pesquisar","termo":"..."} pesquisar algo na web (so se pedirem para pesquisar na internet)\n'
     '{"acao":"spotify","alvo":"curtidas"|"busca","termo":"..."} abrir no app Spotify: as musicas curtidas, ou buscar uma playlist/musica/artista pelo nome. Use sempre que mencionarem Spotify, playlist, musicas ou curtidas\n'
     '{"acao":"tela_cheia_video","volume_max":true|false} colocar o video do navegador em tela cheia\n'
+    '{"acao":"mover_monitor","nome":"...","monitor":"principal"|"segundo"|"terceiro"|"proximo"|"anterior"} mover a janela do aplicativo (nome do app; use "" para a janela ativa) para outro monitor; use quando pedirem "coloca o Spotify no segundo monitor", "deixe o Opera GX no meu monitor principal", "manda essa janela pro outro monitor"\n'
     '{"acao":"navegador","tarefa":"assistir|tela_cheia|pausar|proxima","termo":"...","tela_cheia":true} colocar video ou anime para assistir, dar play ou colocar em tela cheia no navegador\n'
     '{"acao":"mensagem","app":"whatsapp|telegram|discord","destino":"...","texto":"..."} enviar mensagem no WhatsApp Web, Telegram Web ou Discord Web\n'
     '{"acao":"volume","direcao":"cima"|"baixo"|"mudo"}\n'
@@ -3368,14 +3369,16 @@ _FAST_LOCAL_VERBS_RE = re.compile(
     r"\b(toca|tocar|coloca|colocar|poe|bota|botar|da|play|pausa|pausar|continua|continuar|retoma|retomar|"
     r"proxima|proximo|anterior|volta|voltar|abre|abrir|fecha|fechar|inicia|iniciar|entra|entrar|"
     r"assiste|assistir|aumenta|aumentar|sobe|subir|abaixa|abaixar|diminui|diminuir|baixa|baixar|"
-    r"silencia|silenciar|mudo|muta|mutar|maximiza|maximizar|minimiza|minimizar)\b")
+    r"silencia|silenciar|mudo|muta|mutar|maximiza|maximizar|minimiza|minimizar|"
+    r"deixa|deixe|deixar|move|mover|passa|passar|leva|levar|joga|jogar|manda|mandar)\b")
 _FAST_LOCAL_BLOCK_RE = re.compile(
     r"\b(arquivos?|pastas?|codigos?|programa|programar|scripts?|python|terminal|prompt|projetos?|"
     r"repositorios?|edita|editar|escreve|escrever|cria|criar|apaga|apagar|deleta|deletar|instala|instalar|"
     r"desinstala|desinstalar|configura|configurar|mexe|mexer|modifica|modificar|compila|compilar|"
     r"git|html|css|javascript|node|banco de dados|planilha|documento|pdf)\b")
 _FAST_LOCAL_ACTIONS = {"tocar", "spotify", "pausar", "proxima", "anterior", "abrir_app", "fechar_app",
-                       "pesquisar", "tela_cheia_video", "navegador", "volume", "sequencia", "mensagem", "ferramenta"}
+                       "pesquisar", "tela_cheia_video", "navegador", "volume", "sequencia", "mensagem",
+                       "ferramenta", "mover_monitor"}
 
 
 def _fast_local_candidate(n):
@@ -3502,6 +3505,10 @@ def run_local_action(act, command):
         else:
             pc.mute_toggle()
         return "Feito, chefe."
+    if a == "mover_monitor":
+        nome = str(act.get("nome") or "").strip()
+        mon = str(act.get("monitor") or act.get("tela") or "").strip()
+        return pc.mover_para_monitor(nome or None, mon or "segundo")
     if a == "ver_tela":
         return screen_look(str(act.get("pergunta") or "") or None)
     if a == "clicar_tela":

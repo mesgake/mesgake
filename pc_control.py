@@ -491,6 +491,161 @@ def close_window(query=None):
         return None
 
 
+def _monitores():
+    """Lista de monitores conectados (ordem da esquerda para a direita) com work area e flag de principal."""
+    class RECT(ctypes.Structure):
+        _fields_ = [("left", wt.LONG), ("top", wt.LONG), ("right", wt.LONG), ("bottom", wt.LONG)]
+
+    class MONITORINFOEXW(ctypes.Structure):
+        _fields_ = [("cbSize", wt.DWORD), ("rcMonitor", RECT), ("rcWork", RECT),
+                    ("dwFlags", wt.DWORD), ("szDevice", wt.WCHAR * 32)]
+
+    res = []
+    EnumProc = ctypes.WINFUNCTYPE(ctypes.c_bool, wt.HMONITOR, wt.HDC, ctypes.POINTER(RECT), wt.LPARAM)
+
+    def cb(hmon, hdc, lprect, lparam):
+        try:
+            mi = MONITORINFOEXW()
+            mi.cbSize = ctypes.sizeof(MONITORINFOEXW)
+            if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                r = mi.rcMonitor
+                w = mi.rcWork
+                res.append({
+                    "hmon": int(hmon), "left": int(r.left), "top": int(r.top),
+                    "right": int(r.right), "bottom": int(r.bottom),
+                    "work": (int(w.left), int(w.top), int(w.right), int(w.bottom)),
+                    "primary": bool(mi.dwFlags & 1),
+                    "name": mi.szDevice,
+                })
+        except Exception:
+            pass
+        return True
+
+    user32.EnumDisplayMonitors(None, None, EnumProc(cb), 0)
+    res.sort(key=lambda m: (m["left"], m["top"]))
+    return res
+
+
+def _window_monitor_index(hwnd, mons):
+    try:
+        MONITOR_DEFAULTTONEAREST = 2
+        hm = int(user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST))
+        for i, m in enumerate(mons):
+            if m["hmon"] == hm:
+                return i
+    except Exception:
+        pass
+    try:
+        r = wt.RECT()
+        user32.GetWindowRect(hwnd, ctypes.byref(r))
+        cx, cy = (r.left + r.right) // 2, (r.top + r.bottom) // 2
+        for i, m in enumerate(mons):
+            if m["left"] <= cx <= m["right"] and m["top"] <= cy <= m["bottom"]:
+                return i
+    except Exception:
+        pass
+    return 0
+
+
+def mover_para_monitor(query=None, alvo="segundo"):
+    """Move a janela de um app (ou a janela ativa) para outro monitor, localmente e sem OpenCode.
+
+    alvo: principal/primario/1, segundo/secundario/2, terceiro/3, proximo/proxima/outro, anterior.
+    Mantem maximizada se estava maximizada; se nao, mantem o tamanho (limitado ao monitor) e centraliza.
+    """
+    mons = _monitores()
+    if len(mons) < 2:
+        return "Só encontrei um monitor conectado, chefe."
+    q = _norm(query or "")
+    genericos = ("", "esse", "essa", "esse app", "esse aplicativo", "aplicativo", "app",
+                 "janela", "essa janela", "ele", "isso", "o app", "o aplicativo")
+    w = None
+    if q not in genericos:
+        w = find_window(query)
+        if not w:
+            # tenta pelos apelidos/processos conhecidos (ex.: "opera gx" -> app opera)
+            terms = list(_CLOSE_ALIASES.get(q, [])) or []
+            if q not in terms:
+                terms.append(q)
+            best = None
+            for win in list_windows():
+                tn = _norm(win.get("title", ""))
+                an = _norm(win.get("app", ""))
+                if any(t and (t in tn or t in an or (len(an) >= 4 and an in t)) for t in terms):
+                    best = win
+                    break
+            w = best
+    if q in genericos:
+        w = active_window()
+    if not w or not w.get("hwnd"):
+        return "Não achei a janela de %s aberta, chefe." % (query or "nenhum aplicativo")
+    hwnd = int(w["hwnd"])
+    titulo = w.get("title") or w.get("app") or "aplicativo"
+    if "jarvis" in _norm(w.get("app", "")) or "opencode" in _norm(w.get("app", "")):
+        return "Não vou mover a janela do Jarvis, chefe."
+
+    a = _norm(alvo or "segundo")
+    cur = _window_monitor_index(hwnd, mons)
+    if a in ("principal", "primario", "monitor principal", "1", "um", "primeiro", "primeiro monitor"):
+        target = next((i for i, m in enumerate(mons) if m["primary"]), 0)
+        label = "monitor principal"
+    elif a in ("segundo", "segundo monitor", "secundario", "2", "dois", "monitor 2"):
+        others = [i for i, m in enumerate(mons) if not m["primary"]] or list(range(len(mons)))
+        if not others:
+            return "Só encontrei um monitor conectado, chefe."
+        target = others[0]
+        label = "segundo monitor"
+    elif a in ("terceiro", "terceiro monitor", "3", "tres", "monitor 3"):
+        if len(mons) < 3:
+            return "Só encontrei %d monitores conectados, chefe." % len(mons)
+        target = 2
+        label = "terceiro monitor"
+    elif a in ("anterior", "monitor anterior", "voltar", "volta", "esquerda"):
+        target = (cur - 1) % len(mons)
+        label = "monitor anterior"
+    else:
+        # proximo / outro / direita / padrao
+        target = (cur + 1) % len(mons)
+        label = "próximo monitor"
+    if target == cur and a not in ("proximo", "proxima", "outro", "direita"):
+        # pediu o monitor em que ja esta: mesmo assim reposiciona/centraliza se estiver fora da area
+        pass
+    m = mons[target]
+    wl, wt_, wr, wb = m["work"]
+    ww, wh = max(200, wr - wl), max(150, wb - wt_)
+    try:
+        maximizada = bool(user32.IsZoomed(hwnd))
+        minimizada = bool(user32.IsIconic(hwnd))
+        if minimizada:
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        if maximizada:
+            user32.ShowWindow(hwnd, 9)  # restaura para mover de monitor
+        r = wt.RECT()
+        user32.GetWindowRect(hwnd, ctypes.byref(r))
+        cw, ch = max(200, int(r.right - r.left)), max(150, int(r.bottom - r.top))
+        cw, ch = min(cw, ww), min(ch, wh)
+        x = wl + max(0, (ww - cw) // 2)
+        y = wt_ + max(0, (wh - ch) // 2)
+        SWP_NOZORDER, SWP_NOACTIVATE, SWP_SHOWWINDOW = 0x0004, 0x0010, 0x0040
+        user32.SetWindowPos(hwnd, 0, int(x), int(y), int(cw), int(ch),
+                            SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW)
+        if maximizada:
+            user32.ShowWindow(hwnd, 3)  # SW_MAXIMIZE no monitor novo
+        try:
+            user32.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
+        if a in ("principal", "primario", "monitor principal", "1", "um", "primeiro", "primeiro monitor"):
+            return "Feito, chefe. O %s está agora no monitor principal." % titulo[:40]
+        if a in ("segundo", "segundo monitor", "secundario", "2", "dois", "monitor 2"):
+            return "Feito, chefe. O %s está agora no segundo monitor." % titulo[:40]
+        if a in ("anterior", "monitor anterior", "voltar", "volta", "esquerda"):
+            return "Feito, chefe. O %s foi para o monitor anterior." % titulo[:40]
+        return "Feito, chefe. O %s foi para o %s." % (titulo[:40], label)
+    except Exception as e:
+        return "Não consegui mover a janela, chefe (%s)." % e
+
+
 def toggle_fullscreen():
     return press_key("f11")
 
