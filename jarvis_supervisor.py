@@ -412,5 +412,18 @@ def main():
             time.sleep(2.5)
 
 
+_stop_jarvis_tree_original = stop_jarvis_tree
+
+
+def stop_jarvis_tree(proc):
+    """Encerra o Jarvis e, em seguida, garante que a VRAM dele foi liberada (Ollama incluso) e registra quanto."""
+    _stop_jarvis_tree_original(proc)
+    try:
+        import vram_release
+        vram_release.liberar(slog, BASE)
+    except Exception as e:
+        slog("liberacao de VRAM falhou: %s" % e)
+
+
 if __name__ == "__main__":
     main()

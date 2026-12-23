@@ -318,6 +318,9 @@ class Overlay(QWidget):
         self.listen_show = False
         self.listen_anim = 0.0
         self.listen_linger_until = 0.0
+        # Indicador compacto exibido enquanto o agente processa uma pergunta.
+        self.thinking_show = False
+        self.thinking_anim = 0.0
         self.user_level = 0.0
 
         self._timer_interval = 16
@@ -550,6 +553,7 @@ class Overlay(QWidget):
         elif t == "state":
             s = msg.get("s", "")
             self.state = s
+            self.thinking_show = (s == "thinking")
             if s in ("wake", "recording", "follow"):
                 # palavra de ativacao / gravacao / continuacao: expande a barrinha discreta
                 self.listen_show = True
@@ -705,6 +709,13 @@ class Overlay(QWidget):
         if self.user_level > 0.0:
             self.user_level = max(0.0, self.user_level - dt * 1.1)
         want_listen = self.listen_show or (now < self.listen_linger_until)
+        ttarget = 1.0 if self.thinking_show else 0.0
+        tspeed = 8.0 if ttarget > self.thinking_anim else 6.5
+        if self.thinking_anim < ttarget:
+            self.thinking_anim = min(ttarget, self.thinking_anim + tspeed * dt)
+        elif self.thinking_anim > ttarget:
+            self.thinking_anim = max(ttarget, self.thinking_anim - tspeed * dt)
+
         ltarget = 1.0 if want_listen else 0.0
         lspeed = 8.0 if ltarget > self.listen_anim else 6.5
         if self.listen_anim < ltarget:
@@ -712,7 +723,8 @@ class Overlay(QWidget):
         elif self.listen_anim > ltarget:
             self.listen_anim = max(ltarget, self.listen_anim - lspeed * dt)
 
-        visible = self.expanded or self.anim > 0.001 or self.listen_anim > 0.001 or want_listen
+        visible = (self.expanded or self.anim > 0.001 or self.listen_anim > 0.001
+                   or want_listen or self.thinking_anim > 0.001 or self.thinking_show)
         if visible:
             if not self.isVisible():
                 self.show()
@@ -787,7 +799,9 @@ class Overlay(QWidget):
     # ------------------------------------------------------------------ desenho
     def paintEvent(self, event):
         if self.anim <= 0.001:
-            if self.listen_anim > 0.001:
+            if self.thinking_anim > 0.001:
+                self._paint_thinking()
+            elif self.listen_anim > 0.001:
                 self._paint_listen()
             return
         e = ease_out_cubic(self.anim)
@@ -842,6 +856,52 @@ class Overlay(QWidget):
             self._paint_info(p, x, y, w, h)
         p.restore()
         p.restore()
+        p.end()
+
+    # ------------------------------------------------------------------ pensamento discreto
+    def _paint_thinking(self):
+        """Indicador holográfico minimalista enquanto o Jarvis processa uma resposta."""
+        t = time.monotonic() - self._fps_t0
+        e = ease_out_cubic(self.thinking_anim)
+
+        # Pequena cápsula central, sem texto: três pontos em movimento.
+        w, h = 76.0 * (0.45 + 0.55 * e), 40.0
+        x, y = (W - w) / 2.0, 3.0
+        p = QPainter(self)
+        p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+        p.setOpacity(max(0.0, min(1.0, e)))
+
+        rect = QRectF(x, y, w, h)
+        p.setPen(QPen(qcolor(LIME, 105), 1.0))
+        p.setBrush(qcolor("#081321", 238))
+        p.drawRoundedRect(rect, h / 2.0, h / 2.0)
+
+        # Brilho discreto no contorno.
+        p.setPen(QPen(qcolor(LIME_SOFT, 38), 2.0))
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(rect.adjusted(2.0, 2.0, -2.0, -2.0), h / 2.0, h / 2.0)
+
+        # Pontinhos que sobem e descem em sequência, criando um loading suave.
+        cx = x + w / 2.0
+        cy = y + h / 2.0
+        spacing = 12.0
+        for i in range(3):
+            phase = t * 5.2 - i * 0.85
+            pulse = 0.5 + 0.5 * math.sin(phase)
+            radius = 2.8 + 1.5 * pulse
+            dot_y = cy - 3.0 * pulse
+            alpha = int(105 + 145 * pulse)
+
+            glow = QRadialGradient(QPointF(cx + (i - 1) * spacing, dot_y), radius * 2.8)
+            glow.setColorAt(0.0, qcolor(LIME_SOFT, int(alpha * 0.48)))
+            glow.setColorAt(1.0, qcolor(LIME, 0))
+            p.setPen(Qt.NoPen)
+            p.setBrush(glow)
+            p.drawEllipse(QPointF(cx + (i - 1) * spacing, dot_y), radius * 2.8, radius * 2.8)
+
+            p.setBrush(qcolor(LIME_SOFT, alpha))
+            p.drawEllipse(QPointF(cx + (i - 1) * spacing, dot_y), radius, radius)
+
         p.end()
 
     # ------------------------------------------------------------------ escuta discreta

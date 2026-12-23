@@ -63,6 +63,8 @@ DEFAULT_CONFIG = {
     "vision_enabled": True,
     "pc_control_enabled": True,
     "morning_enabled": True,
+    "startup_greeting_enabled": True,
+    "startup_greeting_question": True,
     "morning_city": "",
     "morning_music_enabled": True,
     "morning_music_uri": "spotify:track:6dGnYIeXmHdcikdzNNDMm2",
@@ -131,6 +133,11 @@ def log(msg):
 def debug(msg):
     if DEBUG:
         log("DEBUG " + msg)
+
+def asks_question(text):
+    """Retorna True apenas se a resposta do Jarvis terminar com uma pergunta (?)."""
+    t = (text or "").strip()
+    return bool(t) and t.rstrip().endswith("?")
 
 
 def _excepthook(exc_type, exc, tb):
@@ -575,6 +582,44 @@ def greeting_response(phrase, now):
         g = {"bom dia": "Bom dia", "boa tarde": "Boa tarde", "boa noite": "Boa noite"}[g]
         return "%s, chefe! Hoje é %s. Em que posso ser útil?" % (g, date_text(now))
     return "Oi, chefe! Em que posso ajudar?"
+
+
+def _is_fresh_boot(max_uptime_seconds=180):
+    """Retorna True apenas se o Windows foi iniciado ha pouco tempo."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            uptime_ms = ctypes.windll.kernel32.GetTickCount64()
+            return (float(uptime_ms) / 1000.0) <= float(max_uptime_seconds)
+    except Exception as e:
+        debug("falha ao checar uptime do Windows: %s" % e)
+    return False
+
+
+def _startup_greeting(force=False):
+    """Saudacao apenas na inicializacao recente do PC (ou se force=True)."""
+    if not force and not CFG.get("startup_greeting_enabled", True):
+        return False
+    if not force and not _is_fresh_boot(max_uptime_seconds=180):
+        log("Saudacao ignorada: PC ja estava ligado ha mais de 3 minutos.")
+        return False
+    now = datetime.datetime.now()
+    if 5 <= now.hour < 12:
+        phrase = "bom dia"
+    elif 12 <= now.hour < 18:
+        phrase = "boa tarde"
+    else:
+        phrase = "boa noite"
+    message = greeting_response(phrase, now)
+    if not CFG.get("startup_greeting_question", True):
+        message = re.sub(r"\s*Em que posso ser útil\?\s*$", "", message).strip()
+    try:
+        log("Saudacao de inicializacao habilitada")
+        speak(message)
+        return True
+    except Exception as e:
+        log("Falha na saudacao de inicializacao: %s" % e)
+        return False
 
 
 LOCAL_SITES = [
@@ -1637,25 +1682,24 @@ def sanitize_for_speech(text):
         max_chefe = 1
     t = limit_chefe(t, max_chefe)
     t = _normalize_numbers_pt(t)
-    # so palavras e pausas: qualquer simbolo (*, #, _, /, %, (, ), etc.) vira espaco e nao e lido em voz alta
+    # Mantem pontuacao de frase para o TTS produzir entonacao natural.
+    # Simbolos sem funcao de fala continuam sendo removidos.
     t = re.sub(r"[^\w\s,.?!]", " ", t)
     t = t.replace("_", " ")
-    # Mantem . , ? ! para a entonacao certa;
-    # so limpa travessoes, reticencias, pontuacao duplicada e tokens soltos de pontuacao.
-    t = re.sub(r"\s+[-–—]\s+", ", ", t)            # travessao vira pausa
-    t = re.sub(r"(?:\.\s*){2,}", ", ", t)          # reticencias ("..." ou ". . .") viram pausa
-    t = re.sub(r"(?<![\w])[.,;:!?\-–—]+(?![\w])", " ", t)  # tira tokens so de pontuacao
-    t = re.sub(r"([?!])[?!]+", r"\1", t)           # "??"/"!!" viram "?"/"!"
+    t = re.sub(r"\s+[-–—]\s+", ", ", t)  # travessao vira pausa de fala
+    # Reticencias longas podem gerar leitura estranha; um ponto final preserva a pausa.
+    t = re.sub(r"\.{2,}", ".", t)
+    # Remove somente tokens compostos apenas por pontuacao (ex.: "texto . ?").
+    t = re.sub(r"(?<!\w)[.,;:!?]+(?=\s|$)", " ", t)
+    # Reduz pontuacao repetida sem eliminar o sinal que define a entonacao.
+    t = re.sub(r"([?!]){2,}", r"\1", t)
     t = re.sub(r"[;:]+", ",", t)
     t = t.replace('"', "").replace("'", "")
+    t = re.sub(r"\s+([,.;?!])", r"\1", t)
+    t = re.sub(r"([,.;?!])(?=[^\s\d,.;?!])", r"\1 ", t)
     t = re.sub(r"(?:\s*,\s*){2,}", ", ", t)
-    t = re.sub(r"\s+([,.;:?!])", r"\1", t)
-    t = re.sub(r"([,.;:?!])(?=[^\s\d,.;:?!])", r"\1 ", t)  # garante espaco depois da pontuacao
-    t = re.sub(r"\s*,\s*$", "", t)
-    t = re.sub(r"^[\s,;:?!]+", "", t)
+    t = re.sub(r"^[\s,;:]+", "", t)
     t = re.sub(r"\s+", " ", t).strip()
-    if len(t) > 900:
-        t = t[:897].rsplit(" ", 1)[0].rstrip(" ,;:")
     return t
 
 
@@ -1671,7 +1715,7 @@ def _init_pygame():
         return True
     try:
         import pygame
-        pygame.mixer.pre_init(44100, -16, 1, 512)
+        pygame.mixer.pre_init(44100, -16, 1, int(CFG.get("audio_buffer", 2048)))
         out = CFG.get("output_device")
         if out:
             try:
@@ -1710,6 +1754,39 @@ def ensure_beep():
         log("Falha ao criar beep.wav: %s" % e)
 
 
+_CUE_CACHE = {}
+
+
+def cue(kind):
+    """Sons curtos para voce saber que ele esta ouvindo mesmo sem o bip de chamada.
+    'follow' = conversa continua (pode falar sem dizer Jarvis): dois toques suaves.
+    'oneshot' = ouviu o nome com a frase junto ('Jarvis, que horas sao'): um toque curto."""
+    global _MUTE_UNTIL
+    try:
+        if not CFG.get("cue_sounds", True) or not _init_pygame():
+            return
+        import pygame, math, struct
+        snd = _CUE_CACHE.get(kind)
+        if snd is None:
+            sr = 44100
+            if kind == "follow":
+                parts = [(660, 0.05, 6500), (None, 0.04, 0), (880, 0.05, 6500)]
+            else:
+                parts = [(1175, 0.04, 5500)]
+            buf = bytearray()
+            for f, d, a in parts:
+                n = int(sr * d)
+                for i in range(n):
+                    env = min(1.0, i / (0.006 * sr), (n - i) / (0.012 * sr)) if f else 0.0
+                    buf += struct.pack("<h", int(a * env * math.sin(2 * math.pi * f * i / sr)) if f else 0)
+            snd = pygame.mixer.Sound(buffer=bytes(buf))
+            _CUE_CACHE[kind] = snd
+        _MUTE_UNTIL = max(_MUTE_UNTIL, time.time() + snd.get_length() + 0.03)
+        snd.play()
+    except Exception as e:
+        debug("cue falhou: %s" % e)
+
+
 def beep():
     try:
         if not _init_pygame():
@@ -1717,6 +1794,14 @@ def beep():
         import pygame
         ensure_beep()
         snd = pygame.mixer.Sound(BEEP_FILE)
+        if CFG.get("beep_fast", True):
+            # bip curto, sem esperar: voce ja pode falar o nome e a frase em seguida.
+            # O microfone fica mudo so durante o bip (nao grava o proprio bip); o resto do audio e mantido.
+            global _MUTE_UNTIL
+            ms = int(CFG.get("beep_ms", 70))
+            _MUTE_UNTIL = max(_MUTE_UNTIL, time.time() + ms / 1000.0 + 0.03)
+            snd.play(maxtime=ms, fade_ms=8)
+            return
         snd.play()
         time.sleep(0.18)
     except Exception as e:
@@ -1822,7 +1907,8 @@ def play_media(path, with_levels=True, captions=None, prog_base=0.0, prog_span=1
         if cap_parts and prog_span >= 1.0:
             ov_cap_live(cap_parts[-1], cap_full, 1.0)
         _MUTE_UNTIL = max(_MUTE_UNTIL, time.time() + guard)
-        time.sleep(0.04)
+        # deixa o buffer da placa de som esvaziar: sem isso o final da frase era engolido
+        time.sleep(float(CFG.get("tts_tail_seconds", 0.40)))
         try:
             pygame.mixer.music.unload()
         except Exception:
@@ -2019,17 +2105,40 @@ def _canora_synth(text, voice_name="rafael", speed=1.05):
     return np.concatenate(joined), 24000
 
 
+def _split_tts_piece(piece, limit=179):
+    """Divide frases longas em blocos de ate 180 caracteres, sem cortar palavras."""
+    remaining = (piece or "").strip()
+    out = []
+    while len(remaining) > limit:
+        # Prefere uma pausa natural perto do limite.
+        cut = -1
+        for mark in (",", ";", ":"):
+            pos = remaining.rfind(mark, 0, limit + 1)
+            if pos >= int(limit * 0.55):
+                cut = max(cut, pos + 1)
+        if cut < 0:
+            cut = remaining.rfind(" ", 0, limit + 1)
+        if cut <= 0:
+            cut = limit
+        part = remaining[:cut].strip()
+        remaining = remaining[cut:].strip()
+        if part and part[-1] not in ",;:!?.":
+            part += ","
+        if part:
+            out.append(part)
+    if remaining:
+        out.append(remaining)
+    return out
+
+
 def _canora_split_sentences(text):
-    parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+", text) if p.strip()]
-    merged = []
-    for p in parts:
-        if not normalize(p):
-            continue
-        if merged and len(normalize(p)) < 2:
-            merged[-1] = merged[-1] + " " + p
-        else:
-            merged.append(p)
-    return [p for p in merged if normalize(p)]
+    """Divide por frases completas e limita cada trecho a 180 caracteres."""
+    raw_parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+", text or "") if p.strip()]
+    out = []
+    for part in raw_parts:
+        if normalize(part):
+            out.extend(_split_tts_piece(part, 179))
+    return [p for p in out if normalize(p)]
 
 
 def _smooth_tts_audio(samples, sr, head_ms=40, tail_ms=70, fade_ms=14,
@@ -2114,8 +2223,8 @@ def _smooth_tts_audio(samples, sr, head_ms=40, tail_ms=70, fade_ms=14,
     return x.astype(np.float32)
 
 
-def _xtts_split_chunks(text):
-    """Divide em frases completas (nao em pedacos de 55 chars) para manter a entonacao natural e continua."""
+def _xtts_split_chunks(text, for_synthesis=False):
+    """Divide em frases completas; opcionalmente separa o ponto final do texto enviado ao XTTS."""
     parts = _canora_split_sentences(text)
     out = []
     for p in parts:
@@ -2136,6 +2245,12 @@ def _xtts_split_chunks(text):
         else:
             out.append(p)
     out = [x for x in out if normalize(x)]
+    if for_synthesis:
+        # O ponto continua sendo usado acima para separar as frases e criar pausas.
+        # Mas nao enviamos o ponto final ao XTTS, pois algumas vozes o leem como a palavra "ponto".
+        # Interrogacao e exclamacao permanecem para preservar a entonacao.
+        out = [re.sub(r"\.$", "", x).rstrip() for x in out]
+        out = [x for x in out if normalize(x)]
     # primeira frase longa: comeca com um bloco curto (corte natural em virgula) para o audio sair mais rapido
     if out:
         first = out[0]
@@ -2633,7 +2748,7 @@ def prewarm_tts():
         try:
             vtag = "|".join(str(CFG.get(k)) for k in ("xtts_temperature", "xtts_top_p", "xtts_top_k",
                                                        "xtts_repetition_penalty", "xtts_length_penalty"))
-            key = hashlib.sha1(("xtts2|%s|%s|%s|%s" % (clean, os.path.basename(xref), xspeed, vtag)).encode("utf-8")).hexdigest()
+            key = hashlib.sha1(("xtts3_periodfix|%s|%s|%s|%s" % (clean, os.path.basename(xref), xspeed, vtag)).encode("utf-8")).hexdigest()
             cached = _cache_path(key, ".wav")
             if cached and os.path.exists(cached) and os.path.getsize(cached) > 500:
                 continue
@@ -2771,6 +2886,8 @@ ROUTER_SYSTEM = (
     '{"acao":"pesquisar","termo":"..."} pesquisar algo na web (so se pedirem para pesquisar na internet)\n'
     '{"acao":"spotify","alvo":"curtidas"|"busca","termo":"..."} abrir no app Spotify: as musicas curtidas, ou buscar uma playlist/musica/artista pelo nome. Use sempre que mencionarem Spotify, playlist, musicas ou curtidas\n'
     '{"acao":"tela_cheia_video","volume_max":true|false} colocar o video do navegador em tela cheia\n'
+    '{"acao":"navegador","tarefa":"assistir|tela_cheia|pausar|proxima","termo":"...","tela_cheia":true} colocar video ou anime para assistir, dar play ou colocar em tela cheia no navegador\n'
+    '{"acao":"mensagem","app":"whatsapp|telegram|discord","destino":"...","texto":"..."} enviar mensagem no WhatsApp Web, Telegram Web ou Discord Web\n'
     '{"acao":"volume","direcao":"cima"|"baixo"|"mudo"}\n'
     '{"acao":"ver_tela","pergunta":"..."} olhar a tela e responder\n'
     '{"acao":"ferramenta","nome":"set_timer|add_reminder|take_note|search_notes|get_weather|system_status","args":{...}} uma ferramenta do PC: timer (args seconds), lembrete (args text e when), anotar (take_note args text), buscar anotacao (search_notes args query), clima (get_weather args city opcional), status do PC (system_status args what: cpu, ram, gpu, disk ou battery)\n'
@@ -2786,6 +2903,8 @@ ROUTER_SYSTEM = (
     'Usuario: toca Creepy Tyler no meu Spotify -> {"acao":"tocar","musica":"Creepy Tyler"}\n'
     'Usuario: quem foi Santos Dumont? -> {"acao":"responder","texto":"Santos Dumont foi um inventor brasileiro, pioneiro da aviação, chefe."}\n'
     'Usuario: coloca em tela cheia com volume no maximo -> {"acao":"tela_cheia_video","volume_max":true}\n'
+    'Usuario: coloca o episodio 12 de Solo Leveling em tela cheia -> {"acao":"navegador","tarefa":"assistir","termo":"Solo Leveling episodio 12","tela_cheia":true}\n'
+    'Usuario: manda uma mensagem no whatsapp para Joao dizendo cheguei -> {"acao":"mensagem","app":"whatsapp","destino":"Joao","texto":"cheguei"}\n'
     'Usuario: vai fazer frio hoje na cidade -> {"acao":"ferramenta","nome":"get_weather","args":{}}\n'
     'Usuario: qual a previsao em Recife -> {"acao":"ferramenta","nome":"get_weather","args":{"city":"Recife"}}\n'
     'Usuario: meu pc ta lento, quanta ram sobrando -> {"acao":"ferramenta","nome":"system_status","args":{"what":"ram"}}\n'
@@ -2877,8 +2996,10 @@ def llm_route(command):
     }
     req = urllib.request.Request(LOCAL_LLM_URL, data=json.dumps(payload).encode("utf-8"),
                                  headers={"Content-Type": "application/json"})
+    _route_t0 = time.time()
     with urllib.request.urlopen(req, timeout=float(CFG.get("local_llm_timeout", 12))) as r:
         data = json.loads(r.read().decode("utf-8"))
+    log("Ollama roteador respondeu em %.2fs" % (time.time() - _route_t0))
     raw = ((data.get("message") or {}).get("content") or "").strip()
     try:
         act = json.loads(raw)
@@ -2990,6 +3111,23 @@ def run_local_action(act, command):
         return "Pesquisando %s, chefe." % termo[:50]
     if a == "tela_cheia_video":
         return video_fullscreen(bool(act.get("volume_max")))
+    if a == "navegador":
+        import browser_control as bc
+        tarefa = str(act.get("tarefa") or "assistir").strip().lower()
+        termo = str(act.get("termo") or "").strip()
+        fs = bool(act.get("tela_cheia", True))
+        if tarefa == "assistir":
+            res = bc.abrir_e_assistir(termo or command, fullscreen=fs)
+            return res.get("detail")
+        res = bc.controlar_player(tarefa)
+        return res.get("detail")
+    if a == "mensagem":
+        import browser_control as bc
+        app = str(act.get("app") or "whatsapp").strip().lower()
+        destino = str(act.get("destino") or "").strip()
+        texto = str(act.get("texto") or "").strip()
+        res = bc.enviar_mensagem(app, destino, texto)
+        return res.get("detail")
     if a == "volume":
         d = str(act.get("direcao") or "")
         if d == "cima":
@@ -3050,8 +3188,10 @@ def local_llm_answer(command):
     }
     req = urllib.request.Request(LOCAL_LLM_URL, data=json.dumps(payload).encode("utf-8"),
                                  headers={"Content-Type": "application/json"})
+    _answer_t0 = time.time()
     with urllib.request.urlopen(req, timeout=float(CFG.get("local_llm_timeout", 12))) as r:
         data = json.loads(r.read().decode("utf-8"))
+    log("Ollama resposta conversacional em %.2fs" % (time.time() - _answer_t0))
     text = ((data.get("message") or {}).get("content") or "").strip()
     return text or None
 
@@ -3168,7 +3308,7 @@ def _edge_stream(parts, clean, voice, rate, pitch, begin, tag):
             before += max(1, len(parts[i]))
             played = True
     finally:
-        ex.shutdown(wait=False, cancel_futures=True)
+        ex.shutdown(wait=True, cancel_futures=True)
         for path in paths:
             try:
                 os.remove(path)
@@ -3177,7 +3317,26 @@ def _edge_stream(parts, clean, voice, rate, pitch, begin, tag):
     return played
 
 
+_SPEAK_LOCK = threading.RLock()
+
+
 def speak(text, cfg=CFG, info=None):
+    """Uma fala por vez. Antes, um aviso (timer, tarefa pronta, fila) podia tocar por cima da fala
+    em andamento: o pygame so tem um canal de musica, entao a fala anterior era cortada no meio."""
+    t0 = time.time()
+    # O pygame usa um unico canal de musica. Nunca ultrapasse o lock:
+    # isso sobrepoe duas falas e corta o audio que ja estava tocando.
+    _SPEAK_LOCK.acquire()
+    try:
+        waited = time.time() - t0
+        if waited > 0.3:
+            log("fala enfileirada: esperou %.1fs a fala anterior terminar" % waited)
+        return _speak_impl(text, cfg, info)
+    finally:
+        _SPEAK_LOCK.release()
+
+
+def _speak_impl(text, cfg=CFG, info=None):
     global _tts_counter
     _STOP_SPEAKING.clear()
     _STOP_LISTENING.clear()
@@ -3231,7 +3390,7 @@ def speak(text, cfg=CFG, info=None):
         try:
             vtag = "|".join(str(CFG.get(k)) for k in ("xtts_temperature", "xtts_top_p", "xtts_top_k",
                                                        "xtts_repetition_penalty", "xtts_length_penalty"))
-            key = hashlib.sha1(("xtts2|%s|%s|%s|%s" % (clean, os.path.basename(xref), xspeed, vtag)).encode("utf-8")).hexdigest()
+            key = hashlib.sha1(("xtts3_periodfix|%s|%s|%s|%s" % (clean, os.path.basename(xref), xspeed, vtag)).encode("utf-8")).hexdigest()
             cached = _cache_path(key, ".wav")
             if cached and os.path.exists(cached) and os.path.getsize(cached) > 500:
                 debug("TTS XTTS em cache")
@@ -3239,7 +3398,7 @@ def speak(text, cfg=CFG, info=None):
                 ok = play_media(cached, with_levels=True, captions=(clean, _xtts_split_chunks(clean)))
             if not ok:
                 import numpy as np, soundfile as sf
-                parts = _xtts_split_chunks(clean)
+                parts = _xtts_split_chunks(clean, for_synthesis=True)
                 if len(parts) > 1 and cfg.get("xtts_stream", True):
                     # streaming por frase: a 1a frase ja toca enquanto as proximas sao geradas na GPU
                     q = queue.Queue()
@@ -3301,11 +3460,10 @@ def speak(text, cfg=CFG, info=None):
                                 break
                             if os.path.exists(wp) and os.path.getsize(wp) > 500:
                                 _ov_begin()
-                                try:
-                                    ov_cap_live(parts[i], clean, round(i / float(max(1, len(parts))), 3))
-                                except Exception:
-                                    pass
-                                if play_media(wp, with_levels=True):
+                                _w = [max(1, len(x)) for x in parts]
+                                _tot = float(sum(_w))
+                                if play_media(wp, with_levels=True, captions=(clean, [parts[i]]),
+                                              prog_base=sum(_w[:i]) / _tot, prog_span=_w[i] / _tot):
                                     played_any = True
                                 else:
                                     break
@@ -3318,7 +3476,33 @@ def speak(text, cfg=CFG, info=None):
                                 pass
                     ok = played_any
                 else:
-                    samples, sr = _xtts_synth(clean, xspeed, xref)
+                    # Mesmo sem streaming, textos longos sao sintetizados em blocos curtos
+                    # e unidos antes da reproducao. Isso evita mandar um texto enorme ao XTTS.
+                    if len(parts) > 1:
+                        generated = []
+                        sr = 24000
+                        for part in parts:
+                            if _STOP_SPEAKING.is_set():
+                                break
+                            chunk_samples, chunk_sr = _xtts_synth(part, xspeed, xref)
+                            if chunk_samples is None or len(chunk_samples) == 0:
+                                generated = []
+                                break
+                            if int(chunk_sr) != int(sr):
+                                raise RuntimeError("XTTS retornou taxas de amostragem diferentes")
+                            generated.append(chunk_samples)
+                        if len(generated) == len(parts):
+                            gap = np.zeros(int(0.10 * sr), dtype=np.float32)
+                            joined = []
+                            for j, chunk in enumerate(generated):
+                                if j:
+                                    joined.append(gap)
+                                joined.append(chunk)
+                            samples = np.concatenate(joined)
+                        else:
+                            samples = None
+                    else:
+                        samples, sr = _xtts_synth(parts[0] if parts else clean, xspeed, xref)
                     if samples is not None and len(samples) > 0:
                         sf.write(wav, samples, sr)
                         if os.path.exists(wav) and os.path.getsize(wav) > 500:
@@ -3328,7 +3512,7 @@ def speak(text, cfg=CFG, info=None):
                                 except Exception:
                                     pass
                             _ov_begin()
-                            ok = play_media(wav, with_levels=True, captions=(clean, _xtts_split_chunks(clean)))
+                            ok = play_media(wav, with_levels=True, captions=(clean, parts))
         except Exception as e:
             log("XTTS falhou: %s" % e)
         finally:
@@ -3418,11 +3602,10 @@ def speak(text, cfg=CFG, info=None):
                                 break
                             if os.path.exists(wp) and os.path.getsize(wp) > 500:
                                 _ov_begin()
-                                try:
-                                    ov_cap_live(parts[i], clean, round(i / float(max(1, len(parts))), 3))
-                                except Exception:
-                                    pass
-                                if play_media(wp, with_levels=True):
+                                _w = [max(1, len(x)) for x in parts]
+                                _tot = float(sum(_w))
+                                if play_media(wp, with_levels=True, captions=(clean, [parts[i]]),
+                                              prog_base=sum(_w[:i]) / _tot, prog_span=_w[i] / _tot):
                                     played_any = True
                                 else:
                                     break
@@ -3916,6 +4099,77 @@ def _setup_cuda_dlls():
     return found
 
 
+class _Denoiser:
+    """Reducao de ruido em tempo real (so numpy): corta chiado/ruido constante do microfone SEM depender
+    da supressao de ruido do Windows (que exige falar alto). Subtracao espectral suave e conservadora:
+    estima o ruido de fundo por frequencia, atenua so o que esta no nivel do ruido e preserva a voz."""
+    N = 512
+    HOP = 256
+
+    def __init__(self, np, reduction_db=12.0, hp_hz=70.0, sr=16000):
+        self.np = np
+        self.gmin = 10.0 ** (-abs(float(reduction_db)) / 20.0)
+        self.win = np.sqrt(np.hanning(self.N + 1)[:-1]).astype(np.float32)   # sqrt-Hann: soma perfeita com 50% de sobreposicao
+        self.nb = self.N // 2 + 1
+        self.hp_bins = int(max(0, hp_hz) * self.N / float(sr))
+        self.inbuf = np.zeros(0, dtype=np.float32)
+        self.ola = np.zeros(self.N, dtype=np.float32)
+        self.outq = np.zeros(0, dtype=np.float32)
+        self.P = None        # potencia suavizada
+        self.Nz = None       # estimativa do ruido
+        self.G = np.ones(self.nb, dtype=np.float32)
+        self.frames = 0
+
+    def process(self, x):
+        """x: float32 (amostras int16). Retorna float32 do mesmo tamanho (atraso de ~16 ms)."""
+        np = self.np
+        n = len(x)
+        self.inbuf = np.concatenate([self.inbuf, x.astype(np.float32)])
+        out_chunks = []
+        while len(self.inbuf) >= self.N:
+            fr = self.inbuf[:self.N] * self.win
+            self.inbuf = self.inbuf[self.HOP:]
+            X = np.fft.rfft(fr)
+            pw = (X.real * X.real + X.imag * X.imag).astype(np.float32)
+            if self.P is None:
+                self.P = pw.copy()
+                self.Nz = pw.copy()
+            else:
+                self.P = 0.8 * self.P + 0.2 * pw
+                # ruido: desce rapido quando a potencia cai; sobe devagar (voz nao vira "ruido")
+                down = self.P < self.Nz
+                self.Nz = np.where(down, 0.9 * self.Nz + 0.1 * self.P, self.Nz * 1.0008)
+                self.Nz = np.minimum(self.Nz, self.P * 4.0 + 1.0)
+            self.frames += 1
+            if self.frames < 12:
+                g_t = np.ones(self.nb, dtype=np.float32)   # primeiros ~0,2 s: aprende o ruido sem cortar
+            else:
+                snr = self.P / (self.Nz * 3.0 + 1e-3)          # 3.0 = margem de sobresubtracao
+                g_t = np.clip(1.0 - 1.0 / np.maximum(snr, 1e-3), self.gmin, 1.0)
+                g_t = np.maximum(g_t, self.gmin).astype(np.float32)
+                # suaviza entre frequencias vizinhas (menos "ruido musical")
+                g_t = np.convolve(np.pad(g_t, 1, mode="edge"), np.array([0.25, 0.5, 0.25], dtype=np.float32), mode="valid")
+            # ataque rapido (abre logo ao falar), release lento
+            up = g_t > self.G
+            self.G = np.where(up, 0.2 * self.G + 0.8 * g_t, 0.75 * self.G + 0.25 * g_t).astype(np.float32)
+            G = self.G.copy()
+            if self.hp_bins > 0:
+                G[:self.hp_bins] = 0.0
+            y = np.fft.irfft(X * G, self.N).astype(np.float32) * self.win
+            self.ola += y
+            out_chunks.append(self.ola[:self.HOP].copy())
+            self.ola = np.concatenate([self.ola[self.HOP:], np.zeros(self.HOP, dtype=np.float32)])
+        if out_chunks:
+            self.outq = np.concatenate([self.outq] + out_chunks)
+        if len(self.outq) >= n:
+            res = self.outq[:n]
+            self.outq = self.outq[n:]
+        else:
+            res = np.concatenate([np.zeros(n - len(self.outq), dtype=np.float32), self.outq])
+            self.outq = np.zeros(0, dtype=np.float32)
+        return res
+
+
 class Engine:
     def __init__(self):
         import numpy as np
@@ -3987,6 +4241,7 @@ class Engine:
         self._status_t = time.time()
         self._nf = 6.0
         self._agc_peak = 0.0
+        self._dn = None
         self._agc_gain = 1.0
         self._agc_log_t = 0.0
         self._last_rms = 0
@@ -4025,7 +4280,7 @@ class Engine:
         if status:
             debug("audio status: %s" % status)
         try:
-            out = self._agc(indata)
+            out = self._agc(self._denoise(indata))
             try:
                 # "vivo" = nivel acima do ruido de dither (rms 0/1), ja com o ganho automatico
                 arr = self.np.frombuffer(out, dtype=self.np.int16)
@@ -4037,6 +4292,25 @@ class Engine:
             self.q.put_nowait(out)
         except queue.Full:
             pass
+
+    def _denoise(self, indata):
+        """Reducao de ruido por software (mic_denoise). Se der qualquer erro, passa o audio sem mexer."""
+        if not CFG.get("mic_denoise", True):
+            return indata
+        try:
+            np = self.np
+            if self._dn is None:
+                self._dn = _Denoiser(np, float(CFG.get("mic_denoise_db", 12)), float(CFG.get("mic_highpass_hz", 70)))
+            a = indata.reshape(-1).astype(np.float32)
+            y = self._dn.process(a)
+            return np.clip(y, -32768, 32767).astype(np.int16).reshape(-1, 1)
+        except Exception as e:
+            if not getattr(self, "_dn_err", False):
+                self._dn_err = True
+                log("aviso: reducao de ruido desligada por erro: %s" % e)
+            self._dn = None
+            CFG["mic_denoise"] = False
+            return indata
 
     def _agc(self, indata):
         """Ganho automatico: microfone fraco/ruim chega com volume util para o detector de voz,
@@ -4273,6 +4547,13 @@ class Engine:
         max_r = 0
         e_run = 0
         e_min = max(int(CFG.get("record_energy_rms", 9)), int(2.0 * self._nf))
+        sp_peak = 0.0
+        rel = float(CFG.get("record_end_relative", 0.20))
+        # "voz de verdade" = algum bloco claramente acima do ruido de fundo; sem isso o que o VAD
+        # achou foi so o chiado do microfone
+        strong_thr = float(CFG.get("record_noise_ratio", 2.0)) * max(float(self._nf), 1.0)
+        strong = False
+        t_started = None
         while True:
             if _STOP_LISTENING.is_set():
                 debug("record: cancelado pelo botao PARAR")
@@ -4300,9 +4581,18 @@ class Engine:
                     sp = e_run >= 3
                 else:
                     e_run = 0
+                if sp and started and sp_peak > 0 and r < max(e_min, rel * sp_peak):
+                    # ruido do microfone que o VAD/energia confundem com fala: depois que a voz comecou,
+                    # so conta como fala o que e forte perto do nivel da propria voz
+                    sp = False
+                if r >= strong_thr:
+                    strong = True
                 if sp:
+                    if not started:
+                        t_started = now
                     started = True
                     last_speech = now
+                    sp_peak = max(sp_peak * 0.995, float(r))
                 if DEBUG:
                     debug("rec rms=%d speech=%s started=%s" % (r, sp, started))
             if not started and now - t_begin > wait_start:
@@ -4310,12 +4600,23 @@ class Engine:
                 log("record: nenhuma fala detectada em %.0fs (rms max=%d, limite de energia=%d, blocos=%d, ruido=%.1f)"
                     % (wait_start, max_r, e_min, len(frames), self._nf))
                 return None
+            if (started and not strong and t_started is not None
+                    and now - t_started > float(CFG.get("record_noise_only_seconds", 2.5))):
+                self._rec_stats = {"max_r": max_r, "frames": len(frames), "noise_only": True}
+                log("record: so ruido do microfone (rms max=%d, limite de voz=%d, ruido=%.1f); ignorando"
+                    % (max_r, strong_thr, self._nf))
+                return None
             if started and last_speech is not None and now - last_speech > silence_end:
                 break
             if now - t_begin > max_total:
                 break
         self._rec_stats = {"max_r": max_r, "frames": len(frames)}
         if not frames:
+            return None
+        if started and not strong:
+            self._rec_stats["noise_only"] = True
+            log("record: so ruido do microfone (rms max=%d, limite de voz=%d, ruido=%.1f); ignorando"
+                % (max_r, strong_thr, self._nf))
             return None
         return self.np.concatenate(frames)
 
@@ -4350,6 +4651,8 @@ class Engine:
         now = datetime.datetime.now()
         follow = float(CFG.get("followup_seconds", 9))
         confirmed = False
+        route_act = None
+        route_attempted = False
         n_cmd = normalize(command)
         if re.search(r"\bmodo gamer\b", n_cmd):
             speak("Modo gamer ativado, chefe! Liberando a placa de vídeo. Quando quiser voltar, abra o start_jarvis.bat.")
@@ -4367,6 +4670,14 @@ class Engine:
                                timeout=60, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             except Exception as e:
                 log("Modo gamer: falha ao liberar VRAM: %s" % e)
+            try:
+                # o modelo local (Ollama) e outro processo: ficaria na GPU mesmo depois de o Jarvis fechar
+                import vram_release
+                gone = vram_release.ollama_unload(log)
+                if gone:
+                    log("Modo gamer: Ollama descarregado (%s)" % ", ".join(gone))
+            except Exception as e:
+                log("Modo gamer: falha ao descarregar o Ollama: %s" % e)
             ov_send({"t": "quit"})
             return "exit"
         pending = self.pending_confirm if CFG.get("confirm_sensitive", False) else None
@@ -4421,26 +4732,27 @@ class Engine:
                 ans = " ".join(respostas)
                 remember_turn(command, ans)
                 speak(ans)
-                self.follow_until = time.time() + follow
+                self.follow_until = (time.time() + follow) if asks_question(ans) else 0.0
                 return None
         # pedidos de acao: o modelo local entende primeiro; as regras fixas ficam de reserva
         if CFG.get("local_llm_enabled", True) and not confirmed and not oc_primary_now():
+            route_attempted = True
             try:
-                act = llm_route(command)
+                route_act = llm_route(command)
             except Exception as e:
                 log("Roteador (primeiro) falhou: %s" % e)
-                act = None
-            if act and act.get("acao") not in (None, "responder"):
-                log("Acao local (modelo): %s" % act.get("acao"))
+                route_act = None
+            if route_act and route_act.get("acao") not in (None, "responder"):
+                log("Acao local (modelo): %s" % route_act.get("acao"))
                 try:
-                    ans = run_local_action(act, command)
+                    ans = run_local_action(route_act, command)
                 except Exception as e:
                     log("Acao local falhou: %s" % e)
                     ans = None
                 if ans:
                     remember_turn(command, ans)
                     speak(ans)
-                    self.follow_until = time.time() + follow
+                    self.follow_until = (time.time() + follow) if asks_question(ans) else 0.0
                     return None
         # com o OpenCode como principal, nada e executado localmente antes: so controle puro
         # (sair / resetar / bom dia). O resto vai para o OpenCode uma unica vez.
@@ -4461,8 +4773,8 @@ class Engine:
                 # o briefing (clima + noticias + fotos/videos) chega em segundo plano; nao bloquear com follow-up
                 self.follow_until = 0.0
             else:
-                # conversa continua: nao precisa repetir "Jarvis" na proxima fala
-                self.follow_until = time.time() + follow
+                # conversa continua apenas se o Jarvis fez uma pergunta
+                self.follow_until = (time.time() + follow) if asks_question(resp) else 0.0
             return None
         # cerebro local: pergunta repetida/parecida e respondida sem gastar tokens
         if not confirmed and not needs_confirmation(command) and not oc_primary_now():
@@ -4475,12 +4787,14 @@ class Engine:
                 if media or looks_like_info(command):
                     info = {"title": command, "media": media}
                 speak(spoken, info=info)
-                self.follow_until = time.time() + follow
+                self.follow_until = (time.time() + follow) if asks_question(spoken) else 0.0
                 return None
         if CFG.get("local_llm_enabled", True) and not confirmed and not oc_primary_now() and self.job is None:
             ans = None
             try:
-                act = llm_route(command)
+                # Se o roteador ja foi consultado acima, reutiliza o resultado.
+                # Evita uma segunda chamada identica ao Ollama em perguntas comuns.
+                act = route_act if route_attempted else llm_route(command)
                 if act:
                     log("Acao local: %s" % act.get("acao"))
                     ans = run_local_action(act, command)
@@ -4496,11 +4810,11 @@ class Engine:
             if ans:
                 remember_turn(command, ans)
                 speak(ans)
-                self.follow_until = time.time() + follow
+                self.follow_until = (time.time() + follow) if asks_question(ans) else 0.0
                 return None
         if not CFG.get("opencode_enabled", False):
             speak("Não consegui fazer isso agora, chefe. Pode pedir de outro jeito?")
-            self.follow_until = time.time() + follow
+            self.follow_until = (time.time() + follow) if asks_question(ans) else 0.0
             return None
         if self.job is not None and not self.job["done"].is_set():
             log("Tarefa anterior ainda em andamento; nova fala enfileirada: %s" % command)
@@ -4589,7 +4903,7 @@ class Engine:
             if q:
                 log("Fala enfileirada expirada (>60s): %s" % q.get("command"))
             if job["source"] == "microfone":
-                self.follow_until = time.time() + float(CFG.get("followup_seconds", 9))
+                self.follow_until = (time.time() + float(CFG.get("followup_seconds", 9))) if asks_question(spoken) else 0.0
             return True
         # tarefa ainda rodando: aviso curto so se demorar (> ack_after); depois a cada ~20s
         ack_after = float(CFG.get("ack_after_seconds", 0))
@@ -4803,6 +5117,7 @@ class Engine:
                     if self._follow_logged_until != self.follow_until:
                         self._follow_logged_until = self.follow_until
                         log("ESCUTANDO sem palavra de ativacao por %.0fs: pode falar" % remaining)
+                        cue("follow")
                     self._wake_ignore_before = time.time()
                     ov_state("follow")
                     st = self.follow_up_listen(remaining)
@@ -4835,6 +5150,7 @@ class Engine:
                 if len(after_words) >= 2 or (after_words and len(after_words[0]) >= 4):
                     # comando na mesma frase: "Jarvis, que horas sao?"
                     self.follow_turns = 0
+                    cue("oneshot")
                     try:
                         res = self.handle_transcript(after, source="microfone")
                     except Exception:
@@ -4877,8 +5193,10 @@ class Engine:
                 # ruido de fundo (media lenta dos blocos calmos): base da reserva por energia
                 _r = self.rms(arr)
                 self._last_rms = _r
-                if _r < max(12.0, self._nf * 2.5):
-                    self._nf = 0.995 * self._nf + 0.005 * _r
+                if _r < self._nf:
+                    self._nf = 0.9 * self._nf + 0.1 * _r
+                else:
+                    self._nf = min(float(_r), self._nf * 1.003 + 0.02)
                 # nivel do microfone para a pilula "Ouvindo" (feedback visual de que esta captando)
                 if now - last_lvl_t >= 0.09:
                     last_lvl_t = now
@@ -4942,8 +5260,9 @@ class Engine:
     def beep_and_listen(self):
         _STOP_LISTENING.clear()
         beep()
-        # descarta eco do beep
-        self.drain_seconds(0.15)
+        # descarta eco do beep (no modo rapido nada e descartado: a fala logo apos o nome e mantida)
+        if not CFG.get("beep_fast", True):
+            self.drain_seconds(0.15)
         if _STOP_LISTENING.is_set():
             debug("beep_and_listen cancelado pelo botao PARAR")
             ov_state("listening")
@@ -4982,15 +5301,37 @@ class Engine:
             else:
                 self._ask_repeat("Não ouvi nada, chefe. Pode repetir?")
                 return None
-        dur = len(audio) / SR
-        debug("Comando gravado: %.1fs, rms=%d" % (dur, self.rms(audio)))
-        try:
-            text = self.transcribe(audio, self.small, beam=1)
-        except Exception:
-            log("Erro STT: %s" % traceback.format_exc().replace("\n", " | "))
-            text = ""
-        debug("small: %r" % text)
+        text = ""
+        dur = 0.0
+        name_only = False
+        for _attempt in (0, 1):
+            dur = len(audio) / SR
+            debug("Comando gravado: %.1fs, rms=%d" % (dur, self.rms(audio)))
+            try:
+                text = self.transcribe(audio, self.small, beam=1)
+            except Exception:
+                log("Erro STT: %s" % traceback.format_exc().replace("\n", " | "))
+                text = ""
+            debug("small: %r" % text)
+            # so o nome "Jarvis" (ou nada): o audio do proprio chamado ficou na fila e fechou a gravacao
+            # antes de voce comecar a frase. Nao diz "nao entendi": continua ouvindo, sem novo bip.
+            only_name = (not text) or len(normalize(text)) < 2 or not normalize(strip_wake_phrase(text) or "")
+            if only_name and _attempt == 0 and not _STOP_LISTENING.is_set():
+                log("Chamou, mas ouvi so o nome (%r, %.1fs); continuo ouvindo sem novo bip" % (text, dur))
+                name_only = True
+                ov_state("recording")
+                audio2 = self.record_command(wait_start=float(CFG.get("after_name_wait_seconds", 6.0)))
+                if audio2 is None:
+                    text = ""
+                    break
+                audio = audio2
+                continue
+            break
         self.flush_audio()
+        if name_only and (not text or not normalize(strip_wake_phrase(text) or "")):
+            log("Chamou e nao disse nada alem do nome")
+            self._ask_repeat("Pois não, chefe?")
+            return None
         if not text or len(normalize(text)) < 2:
             log("Chamou, mas o texto saiu vazio (%.1fs de audio, rms=%d)" % (dur, self.rms(audio)))
             self._save_fail_audio(audio, "texto_vazio")
@@ -5037,6 +5378,15 @@ class Engine:
         debug("follow-up small: %r" % text)
         self.flush_audio()
         if not text or len(normalize(text)) < 2:
+            return "none"
+        # o Whisper inventa frases ("Obrigado.", "Legendas pela comunidade...") em cima de ruido de microfone;
+        # na conversa continua (sem nome) isso virava pedido falso e prendia o Jarvis escutando
+        _nt = normalize(text)
+        _peak = int((self._rec_stats or {}).get("max_r", 9999))
+        _noisy = _peak < 3.0 * max(float(self._nf), 1.0)
+        if (re.search(r"\b(legendas?|amara|inscreva|inscrevam|assistir|assistindo|tradu[cç]ao)\b", _nt)
+                or (_noisy and len(_nt.split()) <= 3)):
+            log("follow-up: ignorado, parece ruido transcrito (%r, rms max=%d, ruido=%.1f)" % (text, _peak, self._nf))
             return "none"
         res = None
         self.follow_turns = getattr(self, "follow_turns", 0) + 1
@@ -5199,6 +5549,12 @@ def main():
     threading.Thread(target=_control_server, daemon=True, name="control").start()
     eng.start_stream()
     try:
+        if "--no-startup-greeting" not in args:
+            if os.path.exists(GAME_MANUAL_FLAG):
+                log("Modo gamer manual ativo: pulando saudacao na abertura.")
+            else:
+                _startup_greeting()
+            eng.flush_audio()
         eng.wait_wake_and_command(once=once)
     finally:
         eng.close_stream()

@@ -111,12 +111,15 @@ Sem eles o Jarvis continua funcionando com fallbacks (Kokoro/Canora/Edge/SAPI, r
 - `jarvis.py` — programa principal (escuta, Whisper, roteamento, OpenCode, TTS, mídia, bom dia).
 - `xtts_worker.py` — worker isolado do XTTS-v2 na GPU (processo separado para não conflitar com o Whisper).
 - `jarvis_supervisor.py` — mantém o Jarvis vivo e faz o modo jogo automático.
+- `vram_release.py` — libera/mede a VRAM ao entrar no modo jogo (encerra runner do Ollama se preciso).
 - `overlay.py` / `pointer_overlay.py` — painel flutuante e halo do ponteiro.
 - `pc_control.py` — mouse, teclado, janelas, volume, UI Automation, screenshot.
 - `brain.py` — cérebro local (Q&A com embeddings ONNX).
+- `browser_control.py` — controle do navegador via CDP (assistir/vídeo, play/pause, tela cheia, mensagens web).
 - `vision_worker.py`, `screen_ocr.py` — visão local (SmolVLM + OCR).
 - `jarvis_tools/` — ferramentas MCP do PC (mídia, Spotify, apps, tela, timers, notas, clima).
 - `jarvis_mcp.py` — servidor MCP que expõe `jarvis_tools` ao OpenCode.
+- `lembretes_agendados.py` — lembretes por horário (fala pelo Jarvis no momento configurado).
 - `voz_voicestudio.py` — integração opcional com VoxCPM2 local (desligada por padrão).
 - `config.json`, `opencode.json`, `.opencode/agents/jarvis.md` — configuração e agente de voz.
 - `models/xtts/` — referências de voz (as demais pastas de modelos são baixadas/opcionais).
