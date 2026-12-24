@@ -15,6 +15,7 @@ from ctypes import wintypes
 import datetime
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -54,6 +55,7 @@ NON_GAME_EXE = {
     "code.exe", "opencode.exe", "opencode-cli.exe", "opencode-desktop.exe",
     "windowsterminal.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "conhost.exe", "openconsole.exe",
     "nvidia overlay.exe", "nvidia broadcast.exe", "nvidia app.exe", "wallpaper64.exe", "wallpaper32.exe",
+    "wallpaperui.exe", "wallpaper32.exe",
     "everything.exe", "taskmgr.exe", "mmc.exe", "regedit.exe",
 }
 
@@ -299,12 +301,56 @@ def free_vram():
         slog("falha ao liberar VRAM: %s" % e)
 
 
-def stop_jarvis_tree(proc):
-    """Encerra o Jarvis e TODOS os filhos (Whisper, XTTS, SmolVLM, overlay, pointer)."""
+_HELPER_RE = re.compile(
+    r"(?:^|[\\/\s\"'])(jarvis\.py|xtts_worker\.py|vision_worker\.py|overlay\.py|pointer_overlay\.py|voz_voicestudio\.py)(?:[\s\"']|$)",
+    re.I)
+
+
+def _jarvis_helper_pids(root_pid):
+    """PIDs dos workers do proprio Jarvis (e do CLI do OpenCode), SEM incluir apps/jogos
+    que eles tenham aberto (Spotify, jogo, navegador etc.)."""
+    pids = []
+    if psutil is None:
+        return pids
     try:
-        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+        root = psutil.Process(root_pid)
+        for ch in root.children(recursive=True):
+            try:
+                nm = (ch.name() or "").lower()
+                cmd = " ".join(ch.cmdline() or [])
+                if nm in ("python.exe", "pythonw.exe", "py.exe") and _HELPER_RE.search(cmd):
+                    pids.append(ch.pid)
+                elif nm.startswith("opencode-cli"):
+                    # mata so o proprio processo do CLI/daemon do OpenCode; os filhos dele
+                    # (o jogo/Spotify que o agente abriu) nao sao tocados
+                    pids.append(ch.pid)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    # workers primeiro, depois o principal
+    return pids
+
+
+def stop_jarvis_tree(proc):
+    """Encerra o Jarvis e os workers dele de forma SELETIVA.
+
+    Antes usava `taskkill /F /T /PID jarvis`, que matava TODA a arvore de descendentes:
+    se o OpenCode (ou o proprio Jarvis) tinha aberto o Spotify ou o jogo, esses apps eram
+    filhos do processo e morriam junto - era por isso que o "modo gamer" fechava tudo.
+    Agora so morrem: o processo principal e os workers python do Jarvis (scripts conhecidos)
+    e o CLI do OpenCode; jogos, Spotify, navegadores ou qualquer outro app aberto ficam."""
+    for pid in _jarvis_helper_pids(proc.pid):
+        try:
+            subprocess.run(["taskkill", "/F", "/PID", str(pid)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           creationflags=CREATE_NO_WINDOW, timeout=6)
+        except Exception:
+            pass
+    try:
+        subprocess.run(["taskkill", "/F", "/PID", str(proc.pid)],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                       creationflags=CREATE_NO_WINDOW, timeout=12)
+                       creationflags=CREATE_NO_WINDOW, timeout=8)
     except Exception:
         pass
     try:
