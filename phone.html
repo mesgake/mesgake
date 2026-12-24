@@ -284,16 +284,21 @@
   }
   async function ensureMic() {
     if (micStream && micStream.getAudioTracks().some(function (t) { return t.readyState === 'live'; })) return true;
+    // audio cru do microfone: o processamento de "chamada" do navegador (cancelamento de eco/ruido)
+    // distorce a voz e piora o Whisper. Como aqui e aperta-e-fala, capturamos o som mais limpo possivel.
     try {
-      micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
-    } catch (e) {
-      setState('offline', 'Preciso da permissão do microfone. Toque no botão de novo e permita o acesso.');
-      setLinkChip('err', 'Sem microfone');
-      return false;
+      micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 } });
+    } catch (e1) {
+      try { micStream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
+      catch (e) {
+        setState('offline', 'Preciso da permissão do microfone. Toque no botão de novo e permita o acesso.');
+        setLinkChip('err', 'Sem microfone');
+        return false;
+      }
     }
     inRate = ctx.sampleRate || 48000;
     try { srcNode = ctx.createMediaStreamSource(micStream); } catch (e) { srcNode = null; }
-    proc = ctx.createScriptProcessor(4096, 1, 1);
+    proc = ctx.createScriptProcessor(2048, 1, 1);
     proc.onaudioprocess = function (ev) { if (!rec) return; chunks.push(new Float32Array(ev.inputBuffer.getChannelData(0))); };
     var zero = ctx.createGain(); zero.gain.value = 0;
     if (srcNode) { srcNode.connect(proc); proc.connect(zero); zero.connect(ctx.destination); }
@@ -471,22 +476,45 @@
     var merged = new Float32Array(total), off = 0;
     for (var i = 0; i < chunks.length; i++) { merged.set(chunks[i], off); off += chunks[i].length; }
     chunks = [];
-    if (total / inRate < 0.4) { setState('ready'); setReply('Muito curto. Segure o botão e fale.', false); return; }
-    // normaliza o volume da fala (voz baixa/longe do mic fica mais clara pro Whisper)
+    if (total / inRate < 0.45) { setState('ready'); setReply('Muito curto. Segure o botão e fale.', false); return; }
     var peak = 0;
     for (var k = 0; k < merged.length; k++) { var av = Math.abs(merged[k]); if (av > peak) peak = av; }
-    if (peak > 0.004 && peak < 0.6) {
-      var gain = Math.min(6, 0.8 / peak);
+    if (peak < 0.006) { setState('ready'); setReply('Não ouvi sua voz. Segure o botão perto da boca e fale mais alto.', false); return; }
+    // normaliza so quando a voz veio bem baixa (sem estourar o ruido de fundo)
+    if (peak > 0.01 && peak < 0.3) {
+      var gain = Math.min(6, 0.45 / peak);
       for (var k2 = 0; k2 < merged.length; k2++) merged[k2] *= gain;
     }
-    var ds = downsample(merged, inRate, 16000);
+    setState('waiting');
+    setReply('Pensando...', true);
+    resampleTo16k(merged, inRate).then(sendRecording).catch(function () { sendRecording(downsample(merged, inRate, 16000)); });
+  }
+
+  function sendRecording(ds) {
     var i16 = new Int16Array(ds.length);
     for (var j = 0; j < ds.length; j++) { var s = Math.max(-1, Math.min(1, ds[j])); i16[j] = s < 0 ? s * 0x8000 : s * 0x7FFF; }
     var b64 = i16ToBase64(i16);
     if (!ws || ws.readyState !== 1) { setState('reconnecting'); scheduleReconnect(); return; }
-    try { ws.send(JSON.stringify({ type: 'audio', rate: 16000, data: b64 })); } catch (err) { setState('reconnecting'); scheduleReconnect(); return; }
-    setState('waiting');
-    setReply('Pensando...', true);
+    try { ws.send(JSON.stringify({ type: 'audio', rate: 16000, data: b64 })); } catch (err) { setState('reconnecting'); scheduleReconnect(); }
+  }
+
+  // reamostragem de qualidade (sinc) para 16 kHz via OfflineAudioContext; cai no downsample simples se falhar
+  function resampleTo16k(buf, inR) {
+    return new Promise(function (resolve, reject) {
+      try {
+        if (Math.abs(inR - 16000) < 100) { resolve(buf); return; }
+        var OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+        if (!OAC) { reject(new Error('sem OfflineAudioContext')); return; }
+        var outLen = Math.max(1, Math.round(buf.length * 16000 / inR));
+        var oac = new OAC(1, outLen, 16000);
+        var b = oac.createBuffer(1, buf.length, inR);
+        b.getChannelData(0).set(buf);
+        var src = oac.createBufferSource(); src.buffer = b; src.connect(oac.destination); src.start(0);
+        oac.oncomplete = function (ev) { resolve(ev.renderedBuffer.getChannelData(0)); };
+        oac.startRendering();
+        setTimeout(function () { reject(new Error('timeout resample')); }, 1500);
+      } catch (e) { reject(e); }
+    });
   }
 
   function downsample(buf, inR, outR) {

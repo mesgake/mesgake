@@ -6201,6 +6201,9 @@ class Engine:
         self.whisper_gpu = False
         self.base = None
         self.small = None
+        self.cmd_model = None
+        self._cmd_lock = threading.Lock()
+        self._cmd_failed = False
         # GPU (CUDA): muito mais rapida que a CPU; cai para CPU sozinho se nao der
         wanted = str(CFG.get("whisper_device", "auto")).lower()
         use_gpu = False
@@ -6521,7 +6524,35 @@ class Engine:
     def rms(self, arr):
         return int(self.np.sqrt(self.np.mean(arr.astype(self.np.float32) ** 2)))
 
-    def transcribe(self, audio_i16, model, beam=1, prompt=None, hotwords=None):
+    def _get_cmd_model(self):
+        """Modelo mais preciso para COMANDOS (phone/PC): Whisper large-v3 int8_float16, carregado sob demanda.
+        O turbo (self.small) continua no wake word e na escuta continua. Se falhar, usa o turbo."""
+        name = str(CFG.get("whisper_cmd_model") or "").strip()
+        if not name or getattr(self, "_cmd_failed", False):
+            return None
+        if getattr(self, "cmd_model", None) is not None:
+            return self.cmd_model
+        with self._cmd_lock:
+            if self.cmd_model is not None:
+                return self.cmd_model
+            try:
+                path = name if (os.path.isabs(name) or os.path.exists(name)) else os.path.join(BASE, name)
+                if not os.path.exists(path):
+                    path = name  # deixa o huggingface baixar pelo nome (se tiver internet)
+                gpu = bool(getattr(self, "whisper_gpu", False))
+                ct = str(CFG.get("whisper_cmd_compute", "int8_float16")) if gpu else "int8"
+                from faster_whisper import WhisperModel as _WM
+                t0 = time.time()
+                self.cmd_model = _WM(path, device="cuda" if gpu else "cpu", compute_type=ct,
+                                     cpu_threads=int(CFG.get("whisper_threads", 8)))
+                log("Whisper de comandos (%s, %s) carregado em %.1fs" % (os.path.basename(str(path).rstrip("\\/")), ct, time.time() - t0))
+            except Exception as e:
+                self._cmd_failed = True
+                log("Whisper de comandos falhou (%s); usando o turbo" % str(e)[:160])
+                return None
+        return self.cmd_model
+
+    def transcribe(self, audio_i16, model, beam=1, prompt=None, hotwords=None, strict=False):
         if getattr(self, "whisper_gpu", False):
             beam = max(int(beam), int(CFG.get("whisper_beam_gpu", 3)))  # beam maior = transcreve melhor
         a = audio_i16.astype(self.np.float32) / 32768.0
@@ -6545,8 +6576,40 @@ class Engine:
             except TypeError:
                 kw.pop("hotwords", None)
                 segs, info = model.transcribe(a, **kw)
-            return " ".join(s.text.strip() for s in segs).strip()
-        if model is self.small:
+            if not strict:
+                return " ".join(s.text.strip() for s in segs).strip()
+            # strict: descarta trechos com cara de alucinacao (Whisper inventando frase em cima de ruido/silencio)
+            cand = []
+            for sg in segs:
+                try:
+                    txt = (sg.text or "").strip()
+                    lp = float(getattr(sg, "avg_logprob", 0.0))
+                    nsp = float(getattr(sg, "no_speech_prob", 0.0))
+                    cr = float(getattr(sg, "compression_ratio", 0.0))
+                except Exception:
+                    continue
+                if not txt or not re.search(r"[A-Za-zÀ-ÿ0-9]", txt):
+                    continue  # so pontuacao (". . .") = ruido
+                if nsp > 0.55 or cr > 2.4:
+                    continue
+                cand.append((txt, lp))
+            kept = []
+            for i, (txt, lp) in enumerate(cand):
+                # "Obrigado."/"Amem."/"Cade?" curto no fim = alucinacao classica em cima do silencio depois da fala
+                if i > 0 and len(txt) <= 14 and len(cand) > 1 and lp < -0.8:
+                    continue
+                if lp < -0.95:
+                    continue
+                kept.append(txt)
+            if not kept and cand:
+                # nada passou no corte normal: aceita o melhor trecho se ainda for razoavel (comando curto em audio ruim)
+                best = max(cand, key=lambda kv: kv[1])
+                core = re.sub(r"[^A-Za-zÀ-ÿ0-9 ]", "", best[0]).strip()
+                if best[1] >= -1.10 and len(core) >= 3:
+                    kept = [best[0]]
+            out = " ".join(kept).strip()
+            return out if re.search(r"[A-Za-zÀ-ÿ0-9]", out) else ""
+        if model is self.small or (getattr(self, "cmd_model", None) is not None and model is self.cmd_model):
             with self._small_lock:
                 return _run()
         return _run()
@@ -7599,7 +7662,7 @@ class Engine:
             dur = len(audio) / SR
             debug("Comando gravado: %.1fs, rms=%d" % (dur, self.rms(audio)))
             try:
-                text = self.transcribe(audio, self.small, beam=1, hotwords=CFG.get("whisper_hotwords"))
+                text = self.transcribe(audio, (self._get_cmd_model() or self.small), beam=1, hotwords=CFG.get("whisper_hotwords"), strict=True)
             except Exception:
                 log("Erro STT: %s" % traceback.format_exc().replace("\n", " | "))
                 text = ""
@@ -7662,7 +7725,7 @@ class Engine:
         dur = len(audio) / SR
         debug("follow-up gravado: %.1fs, rms=%d" % (dur, self.rms(audio)))
         try:
-            text = self.transcribe(audio, self.small, beam=1, hotwords=CFG.get("whisper_hotwords"))
+            text = self.transcribe(audio, (self._get_cmd_model() or self.small), beam=1, hotwords=CFG.get("whisper_hotwords"), strict=True)
         except Exception:
             log("Erro STT follow-up: %s" % traceback.format_exc().replace("\n", " | "))
             text = ""
@@ -7746,8 +7809,26 @@ def _phone_transcribe(pcm16):
         a = _np.frombuffer(pcm16, dtype=_np.int16)
         if len(a) < int(SR * 0.25):
             return ""
-        text = eng.transcribe(a, eng.small, beam=int(CFG.get("phone_whisper_beam", 5)),
-                              prompt=CFG.get("whisper_prompt"), hotwords=CFG.get("phone_hotwords"))
+        try:
+            import soundfile as _sf
+            _d = os.path.join(TMP, "phone_audio")
+            os.makedirs(_d, exist_ok=True)
+            _fn = "phone_%s_%03d.wav" % (time.strftime("%Y%m%d_%H%M%S"), int((time.time() % 1) * 1000))
+            _sf.write(os.path.join(_d, _fn), a.astype("float32") / 32768.0, SR, subtype="PCM_16")
+            _olds = sorted(f for f in os.listdir(_d) if f.startswith("phone_") and f.endswith(".wav"))
+            for _f in _olds[:-20]:
+                try:
+                    os.remove(os.path.join(_d, _f))
+                except Exception:
+                    pass
+        except Exception as _e:
+            debug("salvar audio do telefone falhou: %s" % _e)
+        _pk = float(_np.max(_np.abs(a))) if len(a) else 0.0
+        _rms = float(_np.sqrt(_np.mean((a.astype(_np.float32)) ** 2))) if len(a) else 0.0
+        _cm = eng._get_cmd_model() or eng.small
+        text = eng.transcribe(a, _cm, beam=int(CFG.get("phone_whisper_beam", 5)),
+                              prompt=CFG.get("whisper_prompt"), hotwords=CFG.get("phone_hotwords"), strict=True)
+        log("Telefone STT: %.2fs peak=%d rms=%.0f -> %r" % (len(a) / float(SR), _pk, _rms, (text or "").strip()[:120]))
         return (text or "").strip()
     except Exception as e:
         log("Telefone: falha ao transcrever: %s" % e)

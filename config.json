@@ -110,5 +110,8 @@
     "phone_whisper_beam": 5,
     "agent_followup_seconds": 45,
     "phone_hotwords": "Crunchyroll, Dragon Ball Super, Spotify, Fortnite, Opera GX, WhatsApp, Instagram, Discord, YouTube, Netflix, Back in Black, AC/DC, modo agente, tela cheia, segundo monitor, volume, minimiza, maximiza, pausa a música, toca",
-    "whisper_hotwords": "Crunchyroll, Dragon Ball Super, Spotify, Fortnite, Opera GX, WhatsApp, Instagram, Discord, YouTube, Netflix, Back in Black, AC/DC, modo agente, tela cheia, segundo monitor, volume, minimiza, maximiza, pausa a música, toca"
+    "whisper_hotwords": "Crunchyroll, Dragon Ball Super, Spotify, Fortnite, Opera GX, WhatsApp, Instagram, Discord, YouTube, Netflix, Back in Black, AC/DC, modo agente, tela cheia, segundo monitor, volume, minimiza, maximiza, pausa a música, toca",
+    "whisper_beam_gpu": 5,
+    "whisper_cmd_model": "models/whisper-large-v3",
+    "whisper_cmd_compute": "int8_float16"
 }

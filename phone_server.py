@@ -563,6 +563,19 @@ class PhoneServer:
             if len(pcm) > 2 * 16000 * 30:
                 self._send_json(cid, {"type": "error", "text": "Áudio muito longo (máximo 30 segundos)."})
                 return
+            # gate de energia: silencio/chiado muito baixo nao vai pro Whisper (ele inventa frases nesses casos)
+            try:
+                import numpy as _np
+                _arr = _np.frombuffer(pcm[:(len(pcm) // 2) * 2], dtype=_np.int16).astype(_np.float32)
+                _pk = float(_np.max(_np.abs(_arr))) if _arr.size else 0.0
+                _rms = float(_np.sqrt(_np.mean(_arr * _arr))) if _arr.size else 0.0
+            except Exception:
+                _pk, _rms = 9999.0, 9999.0
+            if _pk < 250.0 or _rms < 22.0:
+                _log("telefone: audio fraco ignorado (peak=%.0f rms=%.0f)" % (_pk, _rms))
+                self._send_json(cid, {"type": "error", "text": "Não ouvi sua voz. Segure o botão perto da boca e fale mais alto."})
+                self._send_json(cid, {"type": "done"})
+                return
             self._send_json(cid, {"type": "status", "text": "Transcrevendo..."})
             text = ""
             try:
