@@ -126,11 +126,18 @@ def kill_ollama_runner(log=print):
     if ps is None:
         return 0
     n = 0
-    for p in ps.process_iter(["pid", "name"]):
+    for p in ps.process_iter(["pid", "name", "cmdline"]):
         try:
             nm = (p.info.get("name") or "").lower()
-            if "ollama_llama_server" in nm or nm == "ollama runner" or "ollama-runner" in nm:
-                log("modo gamer: encerrando runner do Ollama pid=%d" % p.info["pid"])
+            cmd = " ".join(p.info.get("cmdline") or []).lower()
+            # o Ollama moderno usa 'llama-server.exe' (dentro da pasta Ollama) e nao 'ollama runner'
+            is_ollama_runner = (
+                "ollama_llama_server" in nm or nm == "ollama runner" or "ollama-runner" in nm
+                or (("llama-server" in nm or "llama_server" in nm or "llama-server.exe" in cmd)
+                    and ("ollama" in cmd or "\\ollama\\" in cmd or "/ollama/" in cmd))
+            )
+            if is_ollama_runner:
+                log("modo gamer: encerrando runner do Ollama pid=%d (%s)" % (p.info["pid"], nm))
                 p.kill()
                 n += 1
         except Exception:
