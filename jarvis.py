@@ -4368,25 +4368,61 @@ _FAST_RULE_BLOCK = re.compile(
     r"playlists?|videos?|filmes?|jogos?|tudo|nada)\b")
 
 
+_FAST_ACT_VERB_RE = re.compile(
+    r"\s+e\s+(?=(?:abra|abre|abrir|inicia|inicie|iniciar|liga|ligue|ligar|roda|rode|rodar|executa|execute|executar|"
+    r"fecha|feche|fechar|encerra|encerre|encerrar|desliga|desligue|desligar|mata|mate|matar)\b)")
+
+
+def _clean_target(raw):
+    t = " ".join(str(raw or "").split()).strip()
+    t = re.sub(r"[^a-z0-9 ]+$", "", t).strip()
+    t = re.sub(r"\b(?:pra|para)\s+mim\b.*$", "", t).strip()
+    t = re.sub(r"\b(?:de novo|denovo|agora|ai|ae|entao|por favor|logo|rapidinho|rapido)\b.*$", "", t).strip()
+    t = re.sub(r"^(?:(?:o|a|os|as|um|uma|meu|minha|meus|minhas|nosso|nossa|do|da|dos|das)\s+)+", "", t).strip()
+    return t
+
+
+def _parse_rule_part(part):
+    p = re.sub(r"[^a-z0-9 ]+$", "", str(part or "")).strip()
+    m = _FAST_OPEN_RE.match(p)
+    if m:
+        return "abrir_app", _clean_target(m.group(2))
+    m = _FAST_CLOSE_RE.match(p)
+    if m:
+        return "fechar_app", _clean_target(m.group(2))
+    return None
+
+
 def _fast_rule_action(n):
-    """'abre/abra/fecha <app>' vira acao local na hora, sem esperar o modelo local (evita timeout do Ollama)."""
+    """'abre/abra/fecha <app>' vira acao local na hora, sem esperar o modelo local (evita timeout do Ollama).
+    Aceita possessivo ('meu fortnite'), complementos ('e abre de novo entao') e sequencia ('fecha o X e abre o X')."""
     if not n:
         return None
     n = re.sub(r"[^a-z0-9 ]+$", "", str(n)).strip()
     if not n or _FAST_RULE_BLOCK.search(n):
         return None
-    m = _FAST_OPEN_RE.match(n)
-    if m:
-        alvo = re.sub(r"^(?:o|a)\s+", "", m.group(2)).strip()
-        if 2 <= len(alvo) <= 40:
-            return {"acao": "abrir_app", "nome": alvo}
-        return None
-    m = _FAST_CLOSE_RE.match(n)
-    if m:
-        alvo = re.sub(r"^(?:o|a)\s+", "", m.group(2)).strip()
-        if 2 <= len(alvo) <= 40:
-            return {"acao": "fechar_app", "nome": alvo}
-    return None
+    chunks = [c for c in _FAST_ACT_VERB_RE.split(n) if c.strip()]
+    if len(chunks) <= 1:
+        r = _parse_rule_part(n)
+        if not r or not (2 <= len(r[1]) <= 40):
+            return None
+        return {"acao": r[0], "nome": r[1]}
+    acts = []
+    last_target = ""
+    for ch in chunks:
+        r = _parse_rule_part(ch)
+        if not r:
+            return None
+        act, alvo = r
+        if not alvo and last_target and act == "abrir_app":
+            alvo = last_target
+        if not (2 <= len(alvo) <= 40):
+            return None
+        acts.append({"acao": act, "nome": alvo})
+        last_target = alvo
+    if len(acts) == 1:
+        return acts[0]
+    return {"acao": "sequencia", "acoes": acts[:4]}
 
 
 def _fast_local_candidate(n):
