@@ -409,7 +409,6 @@
 
   async function startCall() {
     if (state !== 'idle') return;
-    if (!K) { showTokenBox(); return; }
     try { await ensureAudio(); } catch (e) { setStatus('Audio indisponivel neste navegador.'); return; }
     var ok = await ensureMic();
     if (!ok) return;
@@ -421,7 +420,7 @@
     var proto = (location.protocol === 'https:') ? 'wss://' : 'ws://';
     setState('connecting'); setLink('CONECTANDO', false);
     setStatus('Chamando o Jarvis...');
-    try { ws = new WebSocket(proto + location.host + '/ws?k=' + encodeURIComponent(K)); }
+    try { ws = new WebSocket(proto + location.host + '/ws' + (K ? ('?k=' + encodeURIComponent(K)) : '')); }
     catch (e) { setStatus('Não consegui abrir a chamada.'); setState('idle'); return; }
     ws.binaryType = 'arraybuffer';
     ws.onopen = function () {
@@ -575,7 +574,6 @@
   window.addEventListener('beforeunload', function () { if (ws) { try { ws.close(); } catch (e) {} } });
 
   setState('idle'); setLink('LOCAL', false);
-  if (!K) showTokenBox();
 })();
 </script>
 </body>

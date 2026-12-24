@@ -10,17 +10,19 @@ import json
 import math
 import os
 import queue
+import re
 import socket
 import sys
 import threading
 import time
 import traceback
+import unicodedata
 from collections import deque
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import (QBrush, QColor, QConicalGradient, QFont, QFontMetrics, QImage,
                            QLinearGradient, QPainter, QPainterPath, QPen, QPixmap,
-                           QRadialGradient)
+                           QPolygonF, QRadialGradient)
 from PySide6.QtWidgets import QApplication, QWidget
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -122,6 +124,90 @@ def wrap_lines(text, font, max_w, max_lines=3):
     return lines or [""]
 
 
+TOPIC_LABELS = {
+    "blackhole": "ESPAÇO · BURACO NEGRO",
+    "space": "ESPAÇO · COSMOS",
+    "tech": "TECNOLOGIA · SISTEMAS",
+    "money": "ECONOMIA · FINANÇAS",
+    "health": "SAÚDE · CORPO HUMANO",
+    "science": "CIÊNCIA · DESCOBERTA",
+    "nature": "NATUREZA · MEIO AMBIENTE",
+    "music": "MÚSICA · SOM",
+    "food": "GASTRONOMIA · SABORES",
+    "travel": "MUNDO · GEOGRAFIA",
+    "vehicles": "VELOCIDADE · MOTORES",
+    "games": "GAMES · MUNDO DIGITAL",
+    "sports": "ESPORTES · COMPETIÇÃO",
+    "news": "NOTÍCIAS · ATUALIDADES",
+    "concept": "CONCEITO · VISUALIZAÇÃO",
+}
+
+_TOPIC_RULES = (
+    ("tech", r"codigo|programa\w*|python|javascript|\bhtml\b|\bcss\b|computador|internet|inteligencia artificial|\bia\b|\brobo\w*|software|aplicativo|\bapp\b|\bsite\b|github|opencode|tecnologia|algoritmo|hacker|digital|celular|windows|volume|arquivo\w*|pasta|servidor|\bapi\b|banco de dados|senha|login|download|upload|rede|wifi|bluetooth|notebook|placa de video|\bgpu\b|\bcpu\b|memoria ram"),
+    ("money", r"dinheiro|dolar|euro|\breal\b|bitcoin|cripto\w*|economia|mercado|investimento|empresa|negocio|preco|salario|imposto|bolsa|financ\w*|lucro|inflacao|\bpix\b|banco|cartao|renda|venda|compra|barato|caro"),
+    ("health", r"saude|doenca|virus|bacteria|cerebro|coracao|medico|remedio|\bdor\b|sangue|epilepsia|convulsao|neuronio|vacina|cancer|diabetes|hospital|corpo humano|dna|remedio|cirurgia|sintoma|ansiedade|depressao|sono|dieta|exercicio"),
+    ("science", r"ciencia|fisica|quimica|matematica|equacao|atomo|molecula|energia|eletron|gravidade|teoria|experimento|pesquisa|estudo|cientista|calculo|numero|por cento|formula|elemento|reacao|velocidade da luz|espaco-tempo"),
+    ("nature", r"clima|temperatura|chuva|sol|nuvem|tempestade|floresta|arvore|planta|flor|\bmar\b|oceano|praia|\brio\b|montanha|animal|cachorro|gato|passaro|peixe|natureza|terra|meio ambiente|reciclagem|tempo|previsao|vento|calor|frio"),
+    ("music", r"musica|spotify|playlist|cancao|banda|cantor|album|audio|som|ritmo|guitarra|piano|bateria|vinil|fone|rock|pop|samba|funk|melodia|acorde"),
+    ("food", r"comida|receita|cozinhar|prato|restaurante|pizza|hamburguer|cafe|bolo|pao|carne|fruta|jantar|almoco|lanche|bebida|sabor|tempero|queijo|chocolate|sobremesa"),
+    ("travel", r"viagem|viajar|pais|cidade|mapa|turismo|hotel|voo|passagem|destino|estrada|mundo|geografia|capital|europa|brasil|estado|continente|fronteira|aeroporto"),
+    ("vehicles", r"formula 1|formula um|\bcarro\w*|caminhao|\bmoto\w*|corrida|velocidade|motor|veiculo|aviao|navio|trem|piloto|pneu|aceleracao|drift"),
+    ("games", r"jogo\w*|videogame|gamer|\bgame\b|fortnite|roblox|mario|playstation|xbox|steam|console|fase|personagem|nivel|pixel|rpg|minecraft"),
+    ("sports", r"futebol|basquete|esporte|time|campeonato|copa|olimpiada|treino|academia|\bgol\b|placar|jogador|partida|corrida|atletismo|natacao"),
+    ("news", r"noticia|jornal|politica|governo|presidente|eleicao|\blei\b|justica|manchete|senador|deputado|ministro|reforma|projeto de lei"),
+)
+
+
+def _norm_text(s):
+    t = unicodedata.normalize("NFD", str(s or "").lower())
+    return "".join(c for c in t if unicodedata.category(c) != "Mn")
+
+
+def _topic_for(text, title=""):
+    n = _norm_text((title or "") + " " + (text or ""))
+    if re.search(r"buraco\w* negro|horizonte de eventos|espaguetific|singularidade|disco de acrecao|accretion", n):
+        return "blackhole"
+    if re.search(r"\bespaco\b|universo|galaxia|estrela\w*|planeta\w*|sistema solar|marte|jupiter|saturno|\blua\b|nasa|astronauta|foguete|cosmos|orbita|cometa|asteroide|eclipse|nebulosa|buraco negro|via lactea|telescopio|big bang", n):
+        return "space"
+    best, best_score = "concept", 0
+    for key, pat in _TOPIC_RULES:
+        score = len(re.findall(pat, n))
+        if score > best_score:
+            best, best_score = key, score
+    return best
+
+
+_STOP_WORDS = set(("para", "como", "porque", "quando", "onde", "entre", "sobre", "depois", "antes", "muito",
+                   "pouco", "tambem", "ainda", "assim", "mais", "menos", "isso", "isto", "aquilo", "esse",
+                   "essa", "este", "esta", "aquele", "aquela", "voce", "voces", "chefe", "jarvis", "pode",
+                   "podem", "fazer", "coisa", "coisas", "tudo", "todo", "toda", "todos", "todas", "outro",
+                   "outra", "outros", "outras", "porque", "entao", "agora", "hoje", "ontem", "amanha",
+                   "meu", "minha", "seu", "sua", "nosso", "nossa", "ele", "ela", "eles", "elas", "com",
+                   "sem", "uma", "uns", "umas", "dos", "das", "pelo", "pela", "que", "nao", "sim", "sao",
+                   "era", "foi", "ser", "estar", "tem", "ter", "sido", "cada", "qual", "quais", "muito",
+                   "grande", "pequeno", "novo", "nova", "primeiro", "segunda", "parte", "tipo", "forma"))
+
+
+def _topic_keywords(text, limit=4):
+    raw = re.sub(r"[^\wÀ-ÿ-]+", " ", str(text or ""))
+    raw = str(text or "")
+    words = re.findall(r"[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ0-9-]{3,}", raw)
+    out = []
+    seen = set()
+    for w in words:
+        nw = _norm_text(w)
+        if nw in _STOP_WORDS or len(nw) < 4:
+            continue
+        if nw in seen:
+            continue
+        seen.add(nw)
+        out.append(w.upper())
+        if len(out) >= limit:
+            break
+    return out
+
+
+
 class AgentOverlay(QWidget):
     def __init__(self):
         super().__init__()
@@ -169,6 +255,12 @@ class AgentOverlay(QWidget):
         self.video_stop = threading.Event()
         self.video_thread = None
         self.media_status = "empty"
+        self.topic_scene = ""
+        self.topic_label = ""
+        self.topic_title = ""
+        self.topic_keywords = []
+        self.topic_text = ""
+        self.topic_t0 = -10.0
 
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.setblocking(False)
@@ -298,6 +390,23 @@ class AgentOverlay(QWidget):
             self.history = self.history[-60:]
         return True
 
+    def _apply_topic(self, text, title=""):
+        raw = " ".join(str(text or "").split())
+        if len(raw) < 6:
+            return
+        scene = _topic_for(raw, title)
+        if scene == self.topic_scene and raw == self.topic_text:
+            return
+        self.topic_scene = scene
+        self.topic_label = TOPIC_LABELS.get(scene, "VISUALIZAÇÃO DO TEMA")
+        ttl = " ".join(str(title or "").split())
+        if not ttl or ttl.lower() in ("mensagens", "notícias", "noticias"):
+            ttl = raw[:78] + ("…" if len(raw) > 78 else "")
+        self.topic_title = ttl
+        self.topic_keywords = _topic_keywords(raw, 4)
+        self.topic_text = raw
+        self.topic_t0 = time.monotonic()
+
     def on_message(self, msg):
         t = msg.get("t")
         now = time.monotonic()
@@ -324,6 +433,7 @@ class AgentOverlay(QWidget):
                 self.current_jarvis_text = text
                 self.live_text = text
                 self.live_t0 = now
+                self._apply_topic(text, "")
         elif t == "cap_live":
             text = " ".join(str(msg.get("text") or "").split())
             full = " ".join(str(msg.get("full") or text).split())
@@ -333,6 +443,7 @@ class AgentOverlay(QWidget):
                 self.live_t0 = now
             if full:
                 self.live_text = full
+                self._apply_topic(full, "")
             try:
                 pr = msg.get("progress")
                 if pr is not None:
@@ -347,6 +458,7 @@ class AgentOverlay(QWidget):
                 self.current_jarvis_text = text
                 self.live_text = text
                 self.live_t0 = now
+            self._apply_topic(text, title)
             media = msg.get("media") or []
             self.set_media(media if isinstance(media, list) else [], title)
             self.live_progress = 0.0
@@ -358,6 +470,11 @@ class AgentOverlay(QWidget):
             self.current_jarvis_text = ""
             self.live_progress = 0.0
             self.state = "listening"
+            self.topic_scene = ""
+            self.topic_label = ""
+            self.topic_title = ""
+            self.topic_keywords = []
+            self.topic_text = ""
             self.set_media([], "")
         elif t in ("quit", "agent_off"):
             self.timer.stop()
@@ -1246,10 +1363,13 @@ class AgentOverlay(QWidget):
         live_top = y0 + h - live_h
         main_h = max(160.0, live_top - 12.0 - main_top)
         has_media = bool(self.media_items)
+        stage_r = QRectF(x0, main_top, w, main_h)
         if has_media:
-            self._draw_media(p, QRectF(x0, main_top, w, main_h), t)
+            self._draw_media(p, stage_r, t)
+        elif self.topic_scene:
+            self._draw_topic_stage(p, stage_r, t)
         else:
-            self._draw_globe_stage(p, QRectF(x0, main_top, w, main_h), t)
+            self._draw_globe_stage(p, stage_r, t)
         self._draw_live(p, QRectF(x0, live_top, w, live_h), t)
 
     def _draw_globe_stage(self, p, rect, t):
@@ -1366,6 +1486,14 @@ class AgentOverlay(QWidget):
         p.setPen(qcolor(CY, 200))
         p.drawText(QRectF(cx - 280, y + h - 60, 560, 16), Qt.AlignCenter,
                    "INTELIGÊNCIA HOLOGRÁFICA  ·  MODO AGENTE")
+
+    def _draw_topic_stage(self, p, rect, t):
+        try:
+            import agent_scenes
+            agent_scenes.draw(self, p, rect, t)
+        except Exception:
+            alog("cena do tema falhou: %s" % traceback.format_exc().replace("\n", " | "))
+            self._draw_globe_stage(p, rect, t)
 
     def _mini_card(self, p, rect, title, rows):
         self._panel(p, rect, title, alpha=205)

@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#020812">
+<title>J.A.R.V.I.S. · Acesso Restrito</title>
+<style>
+  :root { --cy:#5fd3ff; --cy2:#a9edff; --gold:#ffd166; --red:#ff5d73; --green:#54f2b0; --dim:#6f9bbd; --line:rgba(95,211,255,.28); }
+  * { box-sizing:border-box; margin:0; padding:0; -webkit-tap-highlight-color:transparent; }
+  html, body { min-height:100%; }
+  body {
+    font-family:'Segoe UI', system-ui, -apple-system, sans-serif; color:#eef9ff; background:#01050c;
+    background-image:
+      radial-gradient(ellipse at 50% 28%, rgba(35,120,220,.30), transparent 58%),
+      radial-gradient(ellipse at 50% 100%, rgba(10,40,90,.45), transparent 60%),
+      linear-gradient(180deg, #020a17 0%, #04162d 45%, #020711 100%);
+    min-height:100vh; display:flex; align-items:center; justify-content:center; padding:18px; overflow-x:hidden;
+  }
+  body::before {
+    content:''; position:fixed; inset:0; pointer-events:none; opacity:.5;
+    background-image:linear-gradient(rgba(95,211,255,.06) 1px, transparent 1px), linear-gradient(90deg, rgba(95,211,255,.06) 1px, transparent 1px);
+    background-size:44px 44px;
+    -webkit-mask-image:linear-gradient(180deg, #000 0%, transparent 70%); mask-image:linear-gradient(180deg, #000 0%, transparent 70%);
+  }
+  body::after {
+    content:''; position:fixed; inset:0; pointer-events:none;
+    background:linear-gradient(180deg, transparent 0%, rgba(95,211,255,.05) 50%, transparent 100%);
+    height:140px; animation:scan 6s linear infinite;
+  }
+  @keyframes scan { 0% { transform:translateY(-160px); } 100% { transform:translateY(110vh); } }
+  .wrap { position:relative; width:100%; max-width:400px; z-index:2; }
+  .top { text-align:center; margin-bottom:14px; }
+  .logo-ring {
+    width:96px; height:96px; margin:0 auto 12px; position:relative;
+  }
+  .logo-ring svg { width:100%; height:100%; display:block; animation:spin 14s linear infinite; }
+  .logo-ring .core {
+    position:absolute; inset:33px; border-radius:50%;
+    background:radial-gradient(circle at 38% 34%, #ffffff 0%, #9feaff 30%, #2f8cff 68%, #0a2a66 100%);
+    box-shadow:0 0 22px rgba(95,211,255,.85), 0 0 46px rgba(47,140,255,.45), inset 0 0 12px rgba(255,255,255,.35);
+    animation:pulse 2.6s ease-in-out infinite;
+  }
+  @keyframes spin { to { transform:rotate(360deg); } }
+  @keyframes pulse { 0%,100% { transform:scale(1); opacity:.95; } 50% { transform:scale(1.07); opacity:1; } }
+  h1 { font-size:25px; font-weight:800; letter-spacing:5px; text-shadow:0 0 18px rgba(95,211,255,.45); }
+  .sub { margin-top:5px; font:700 9px/1.4 Consolas, monospace; letter-spacing:2.4px; color:var(--cy); opacity:.9; }
+  .card {
+    position:relative; padding:20px 18px 18px; border-radius:14px;
+    background:linear-gradient(180deg, rgba(7,28,51,.86), rgba(3,15,30,.92));
+    border:1px solid rgba(95,211,255,.34);
+    box-shadow:0 0 0 1px rgba(95,211,255,.06), 0 18px 50px rgba(0,0,0,.55), inset 0 1px 0 rgba(169,237,255,.12);
+    backdrop-filter:blur(8px);
+  }
+  .card::before, .card::after {
+    content:''; position:absolute; width:26px; height:26px; border:2px solid var(--cy2); opacity:.75; pointer-events:none;
+  }
+  .card::before { top:-1px; left:-1px; border-right:none; border-bottom:none; border-radius:14px 0 0 0; }
+  .card::after { bottom:-1px; right:-1px; border-left:none; border-top:none; border-radius:0 0 14px 0; }
+  .card-title { font:700 9px/1 Consolas, monospace; letter-spacing:2px; color:var(--cy2); display:flex; justify-content:space-between; align-items:center; margin-bottom:16px; }
+  .dot { display:inline-block; width:7px; height:7px; border-radius:50%; background:var(--green); box-shadow:0 0 10px var(--green); margin-right:6px; animation:blink 1.6s ease-in-out infinite; }
+  @keyframes blink { 50% { opacity:.35; } }
+  label { display:block; font:700 9px/1 Consolas, monospace; letter-spacing:1.8px; color:var(--dim); margin:0 0 7px 2px; }
+  .field { position:relative; margin-bottom:14px; }
+  .field input {
+    width:100%; background:rgba(3,14,28,.92); border:1px solid var(--line); color:#f0fbff;
+    border-radius:9px; padding:14px 44px 14px 14px; font-size:16px; outline:none; transition:border-color .2s, box-shadow .2s;
+    font-family:'Segoe UI', system-ui, sans-serif;
+  }
+  .field input::placeholder { color:rgba(111,155,189,.6); }
+  .field input:focus { border-color:rgba(95,211,255,.8); box-shadow:0 0 0 3px rgba(95,211,255,.12), 0 0 18px rgba(95,211,255,.18); }
+  .field .ico { position:absolute; right:14px; top:50%; transform:translateY(-50%); width:18px; height:18px; opacity:.6; pointer-events:none; }
+  .eye { position:absolute; right:8px; top:50%; transform:translateY(-50%); background:none; border:none; color:var(--dim); cursor:pointer; padding:8px; display:flex; }
+  .eye svg { width:19px; height:19px; }
+  .eye:hover { color:var(--cy2); }
+  .btn {
+    width:100%; margin-top:6px; padding:15px 16px; cursor:pointer; border-radius:10px;
+    font:800 12px/1 Consolas, monospace; letter-spacing:2.2px; color:#02101f;
+    background:linear-gradient(180deg, #c9f5ff 0%, #6fdcff 38%, #2f9dff 100%);
+    border:1px solid rgba(200,245,255,.85);
+    box-shadow:0 0 22px rgba(95,211,255,.35), inset 0 1px 0 rgba(255,255,255,.6);
+    transition:transform .12s, box-shadow .2s, filter .2s;
+  }
+  .btn:active { transform:scale(.985); }
+  .btn:disabled { filter:grayscale(.35) brightness(.8); cursor:wait; }
+  .btn:hover { box-shadow:0 0 30px rgba(95,211,255,.55), inset 0 1px 0 rgba(255,255,255,.6); }
+  .err {
+    display:none; margin-top:12px; padding:11px 12px; border-radius:8px; font-size:12.5px; line-height:1.4;
+    color:#ffdbe1; background:rgba(255,93,115,.12); border:1px solid rgba(255,93,115,.5);
+  }
+  .err.show { display:block; animation:shake .35s; }
+  .err.ok { color:#c9ffe8; background:rgba(84,242,176,.10); border-color:rgba(84,242,176,.5); animation:none; }
+  @keyframes shake { 20% { transform:translateX(-5px); } 45% { transform:translateX(5px); } 70% { transform:translateX(-3px); } 100% { transform:translateX(0); } }
+  .meta { display:flex; justify-content:space-between; align-items:center; margin-top:14px; font:700 8px/1 Consolas, monospace; letter-spacing:1.4px; color:var(--dim); }
+  .meta b { color:var(--green); }
+  .foot { text-align:center; margin-top:14px; font:700 8px/1.6 Consolas, monospace; letter-spacing:1.8px; color:rgba(111,155,189,.75); }
+  .foot b { color:var(--cy); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <div class="logo-ring" aria-hidden="true">
+      <svg viewBox="0 0 100 100" fill="none">
+        <circle cx="50" cy="50" r="46" stroke="rgba(95,211,255,.36)" stroke-width="1.4"/>
+        <circle cx="50" cy="50" r="39" stroke="rgba(95,211,255,.7)" stroke-width="1.8" stroke-dasharray="58 30"/>
+        <circle cx="50" cy="50" r="31" stroke="rgba(169,237,255,.85)" stroke-width="1.6" stroke-dasharray="26 16"/>
+        <circle cx="50" cy="50" r="24" stroke="rgba(47,140,255,.6)" stroke-width="1.2" stroke-dasharray="4 6"/>
+        <g stroke="rgba(95,211,255,.55)" stroke-width="1">
+          <line x1="50" y1="1" x2="50" y2="8"/><line x1="50" y1="92" x2="50" y2="99"/>
+          <line x1="1" y1="50" x2="8" y2="50"/><line x1="92" y1="50" x2="99" y2="50"/>
+        </g>
+      </svg>
+      <div class="core"></div>
+    </div>
+    <h1>J.A.R.V.I.S.</h1>
+    <div class="sub">ACESSO RESTRITO · CANAL CRIPTOGRAFADO</div>
+  </div>
+
+  <div class="card">
+    <div class="card-title"><span><span class="dot"></span>AUTENTICAÇÃO DO OPERADOR</span><span>v2.0</span></div>
+    <form id="loginForm" autocomplete="on" novalidate>
+      <div class="field">
+        <label for="email">E-MAIL</label>
+        <input id="email" name="email" type="email" inputmode="email" autocomplete="username" placeholder="seu@email.com" required>
+      </div>
+      <div class="field">
+        <label for="password">SENHA</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" placeholder="••••••••" required>
+        <button type="button" class="eye" id="eyeBtn" aria-label="Mostrar senha">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+        </button>
+      </div>
+      <button class="btn" id="goBtn" type="submit">AUTENTICAR</button>
+      <div class="err" id="err"></div>
+    </form>
+    <div class="meta"><span>STATUS <b>ONLINE</b></span><span>PROTOCOLO <b>SEGURO</b></span></div>
+  </div>
+  <div class="foot">J.A.R.V.I.S. · <b>MOBILE LINK</b> · LINHAGEM DIRETA AO NÚCLEO</div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+  var form = document.getElementById('loginForm');
+  var email = document.getElementById('email');
+  var pass = document.getElementById('password');
+  var btn = document.getElementById('goBtn');
+  var err = document.getElementById('err');
+  var eye = document.getElementById('eyeBtn');
+  var emailKey = 'jarvis_login_email';
+  try { var saved = localStorage.getItem(emailKey); if (saved) { email.value = saved; } } catch (e) {}
+
+  function showErr(msg, ok) {
+    err.textContent = msg || '';
+    err.classList.toggle('show', !!msg);
+    err.classList.toggle('ok', !!ok);
+  }
+
+  eye.addEventListener('click', function () {
+    var show = pass.type === 'password';
+    pass.type = show ? 'text' : 'password';
+    eye.setAttribute('aria-label', show ? 'Ocultar senha' : 'Mostrar senha');
+  });
+
+  form.addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    showErr('');
+    var u = (email.value || '').trim();
+    var p = pass.value || '';
+    if (!u || !p) { showErr('Preencha o e-mail e a senha para continuar.'); return; }
+    btn.disabled = true; btn.textContent = 'VERIFICANDO...';
+    fetch('/login', {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user: u, pass: p })
+    }).then(function (r) {
+      return r.json().catch(function () { return { ok: false }; }).then(function (j) { return { status: r.status, body: j }; });
+    }).then(function (res) {
+      if (res.status === 200 && res.body && res.body.ok) {
+        try { localStorage.setItem(emailKey, u); } catch (e) {}
+        showErr('Acesso autorizado. Abrindo o canal...', true);
+        btn.textContent = 'ACESSO LIBERADO';
+        setTimeout(function () { location.replace('/'); }, 450);
+        return;
+      }
+      if (res.status === 429) showErr('Muitas tentativas. Aguarde alguns minutos e tente de novo.');
+      else showErr('E-mail ou senha incorretos. Verifique e tente novamente.');
+      btn.disabled = false; btn.textContent = 'AUTENTICAR';
+      pass.value = ''; pass.focus();
+    }).catch(function () {
+      showErr('Não consegui falar com o Jarvis. Confira sua conexão e tente de novo.');
+      btn.disabled = false; btn.textContent = 'AUTENTICAR';
+    });
+  });
+
+  setTimeout(function () { if (!email.value) email.focus(); else pass.focus(); }, 350);
+})();
+</script>
+</body>
+</html>

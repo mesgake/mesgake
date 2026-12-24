@@ -10,6 +10,7 @@
 import asyncio
 import atexit
 import base64
+import hashlib
 import hmac
 import json
 import os
@@ -29,7 +30,12 @@ TOKEN_FILE = os.path.join(TMP, "phone_token.txt")
 URL_FILE = os.path.join(TMP, "phone_url.txt")
 LOCAL_URL_FILE = os.path.join(TMP, "phone_url_local.txt")
 QR_FILE = os.path.join(TMP, "phone_qr.png")
+AUTH_FILE = os.path.join(TMP, "phone_auth.json")
+SESSIONS_FILE = os.path.join(TMP, "phone_sessions.json")
+COOKIE_NAME = "jarvis_sid"
+SESSION_DAYS = 180
 LOG_FILE = os.path.join(LOGS, "phone.log")
+TAILSCALE_EXE = r"C:\Program Files\Tailscale\tailscale.exe"
 CLOUDFLARED_EXE = os.path.join(BASE, "tools", "cloudflared", "cloudflared.exe")
 CLOUDFLARED_URL = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe"
 
@@ -72,6 +78,140 @@ def _make_qr(url):
         _log("QR falhou: %s" % e)
         return False
 
+
+
+
+def _pbkdf2(password, salt_hex, iterations=200000):
+    return hashlib.pbkdf2_hmac("sha256", str(password or "").encode("utf-8"),
+                               bytes.fromhex(str(salt_hex)), int(iterations)).hex()
+
+
+def set_credentials(user, password):
+    """Salva o login do site do celular (hash PBKDF2; a senha em si nao fica gravada)."""
+    os.makedirs(TMP, exist_ok=True)
+    salt = secrets.token_hex(16)
+    data = {"user": str(user or "").strip().lower(), "salt": salt,
+            "hash": _pbkdf2(password, salt), "iter": 200000}
+    tmp = AUTH_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    os.replace(tmp, AUTH_FILE)
+    _log("credenciais do site do celular atualizadas (%s)" % data["user"])
+    return data
+
+
+def _load_auth():
+    try:
+        with open(AUTH_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        if d.get("user") and d.get("salt") and d.get("hash"):
+            return d
+    except Exception:
+        pass
+    return None
+
+
+def _check_login(user, password):
+    d = _load_auth()
+    if not d:
+        return False
+    try:
+        u_ok = hmac.compare_digest(str(user or "").strip().lower(), str(d["user"]))
+        h_ok = hmac.compare_digest(_pbkdf2(password, d["salt"], d.get("iter", 200000)), str(d["hash"]))
+        return bool(u_ok and h_ok)
+    except Exception:
+        return False
+
+
+def _load_sessions():
+    try:
+        with open(SESSIONS_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict):
+            return d
+    except Exception:
+        pass
+    return {}
+
+
+def _save_sessions(sess):
+    try:
+        tmp = SESSIONS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(sess, f)
+        os.replace(tmp, SESSIONS_FILE)
+    except Exception:
+        pass
+
+
+def _new_session():
+    now = time.time()
+    sess = {k: v for k, v in _load_sessions().items() if float(v or 0) > now}
+    tok = secrets.token_urlsafe(32)
+    sess[tok] = now + SESSION_DAYS * 86400
+    _save_sessions(sess)
+    return tok
+
+
+def _session_valid(tok):
+    if not tok:
+        return False
+    exp = _load_sessions().get(str(tok))
+    try:
+        return bool(exp and float(exp) > time.time())
+    except Exception:
+        return False
+
+
+def _tailscale_funnel_url(port):
+    """Se o Tailscale Funnel ja estiver servindo esta porta, devolve o link fixo https."""
+    if not os.path.exists(TAILSCALE_EXE):
+        return None
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+    def _from_status():
+        r = subprocess.run([TAILSCALE_EXE, "funnel", "status", "--json"], capture_output=True,
+                           text=True, encoding="utf-8", errors="replace", timeout=8, creationflags=flags)
+        d = json.loads(r.stdout or "{}")
+        allow = d.get("AllowFunnel") or {}
+        for key, cfg in (d.get("Web") or {}).items():
+            host = str(key).split(":")[0]
+            if not host or "/" not in ((cfg or {}).get("Handlers") or {}):
+                continue
+            if allow.get(key):
+                return "https://%s/" % host
+        return None
+
+    try:
+        url = _from_status()
+        if url:
+            return url
+    except Exception as e:
+        _log("tailscale funnel status falhou: %s" % e)
+    # ainda nao configurado: tenta configurar (se o Funnel nao estiver habilitado, desiste rapido)
+    try:
+        subprocess.run([TAILSCALE_EXE, "funnel", "--bg", str(int(port))], capture_output=True,
+                       text=True, encoding="utf-8", errors="replace", timeout=6, creationflags=flags)
+    except Exception as e:
+        _log("tailscale funnel --bg nao concluiu: %s" % e)
+    try:
+        return _from_status()
+    except Exception:
+        return None
+
+
+def _start_tailscale_funnel(port, stop_evt):
+    url = _tailscale_funnel_url(port)
+    if not url:
+        return None
+    try:
+        with open(URL_FILE, "w", encoding="utf-8") as f:
+            f.write(url)
+    except Exception:
+        pass
+    _make_qr(url)
+    _log("link fixo pronto (Tailscale Funnel): " + url)
+    return url
 
 def _kill_old_cloudflared():
     try:
@@ -141,14 +281,14 @@ def _start_cloudflared(port, token, stop_evt):
                             time.sleep(0.25)
                         if stop_evt.is_set():
                             break
-                        full = found + "/?k=" + token
+                        full = found + "/"
                         try:
                             with open(URL_FILE, "w", encoding="utf-8") as f:
                                 f.write(full)
                         except Exception:
                             pass
                         _make_qr(full)
-                        _log("link publico pronto: " + full)
+                        _log("link publico (temporario, cloudflared) pronto: " + full)
                 elif re.search(r"\bERR\b|error|failed", line or "", re.I):
                     _log("cloudflared: " + (line or "").strip()[:200])
         except Exception as e:
@@ -176,6 +316,8 @@ class PhoneServer:
         self.on_call_end = None
         self._audio_seq = 0
         self._closed = threading.Event()
+        self.public_url = ""
+        self._login_fail = {}
 
     # ------------------------------------------------------------ ciclo de vida
     def start(self, port=8765, cloudflare=True, transcribe_cb=None, command_cb=None,
@@ -195,12 +337,16 @@ class PhoneServer:
         self.on_call_end = on_call_end
         threading.Thread(target=self._run_loop, daemon=True, name="phone-server").start()
         self.ready.wait(4.0)
-        local = "http://127.0.0.1:%d/?k=%s" % (self.port, self.token)
+        local = "http://127.0.0.1:%d/" % self.port
         try:
             open(LOCAL_URL_FILE, "w", encoding="utf-8").write(local)
         except Exception:
             pass
-        if cloudflare:
+        # link fixo primeiro (Tailscale Funnel); cloudflared quick tunnel so como reserva
+        pub = _start_tailscale_funnel(self.port, self.stop_evt)
+        if pub:
+            self.public_url = pub
+        elif cloudflare:
             self.tunnel_proc = _start_cloudflared(self.port, self.token, self.stop_evt)
         atexit.register(self.stop)
         return self
@@ -235,6 +381,9 @@ class PhoneServer:
         from aiohttp import web
         app = web.Application()
         app.router.add_get("/", self._index)
+        app.router.add_get("/login", self._index)
+        app.router.add_post("/login", self._login_post)
+        app.router.add_post("/logout", self._logout)
         app.router.add_get("/health", self._health)
         app.router.add_get("/ws", self._ws)
         runner = web.AppRunner(app, access_log=None)
@@ -254,13 +403,70 @@ class PhoneServer:
 
     async def _index(self, request):
         from aiohttp import web
+        authed = _session_valid(request.cookies.get(COOKIE_NAME))
+        page = "phone.html" if authed else "phone_login.html"
         try:
-            with open(os.path.join(BASE, "phone.html"), "r", encoding="utf-8") as f:
+            with open(os.path.join(BASE, page), "r", encoding="utf-8") as f:
                 html = f.read()
         except Exception as e:
-            return web.Response(status=500, text="phone.html indisponivel: %s" % e)
+            return web.Response(status=500, text="%s indisponivel: %s" % (page, e))
         return web.Response(text=html, content_type="text/html", charset="utf-8",
-                            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+                            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+                                     "Referrer-Policy": "no-referrer"})
+
+    async def _login_post(self, request):
+        from aiohttp import web
+        peer = str(request.headers.get("X-Forwarded-For") or request.remote or "?").split(",")[0].strip()
+        now = time.time()
+        cnt, until = self._login_fail.get(peer, (0, 0.0))
+        if now < until:
+            return web.json_response({"ok": False, "error": "rate"}, status=429)
+        data = {}
+        try:
+            if "json" in str(request.content_type or ""):
+                data = await request.json()
+            else:
+                data = dict(await request.post())
+        except Exception:
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        user = str(data.get("user") or data.get("email") or data.get("nome") or "").strip()
+        pwd = str(data.get("pass") or data.get("password") or data.get("senha") or "")
+        ok = False
+        try:
+            ok = _check_login(user, pwd)
+        except Exception as e:
+            _log("erro no login: %s" % e)
+        if not ok:
+            cnt += 1
+            if cnt >= 8:
+                self._login_fail[peer] = (0, now + 180)
+                _log("login bloqueado por 3 min (%s)" % peer)
+            else:
+                self._login_fail[peer] = (cnt, 0.0)
+            _log("login negado (%s)" % peer)
+            await asyncio.sleep(0.6)
+            return web.json_response({"ok": False, "error": "credenciais"}, status=401)
+        self._login_fail.pop(peer, None)
+        tok = _new_session()
+        https = (str(request.headers.get("X-Forwarded-Proto", "")).lower() == "https") or (request.scheme == "https")
+        resp = web.json_response({"ok": True})
+        resp.set_cookie(COOKIE_NAME, tok, max_age=SESSION_DAYS * 86400, path="/", httponly=True,
+                        samesite="Lax", secure=bool(https))
+        _log("login OK (%s)" % peer)
+        return resp
+
+    async def _logout(self, request):
+        from aiohttp import web
+        tok = request.cookies.get(COOKIE_NAME)
+        if tok:
+            sess = _load_sessions()
+            if sess.pop(str(tok), None) is not None:
+                _save_sessions(sess)
+        resp = web.json_response({"ok": True})
+        resp.del_cookie(COOKIE_NAME, path="/")
+        return resp
 
     async def _health(self, request):
         from aiohttp import web
@@ -270,8 +476,10 @@ class PhoneServer:
     async def _ws(self, request):
         from aiohttp import web, WSMsgType
         tok = str(request.query.get("k") or "")
-        if not self.token or not hmac.compare_digest(tok, self.token):
-            return web.Response(status=403, text="Link invalido. Use o QR/link atual do Jarvis.")
+        by_cookie = _session_valid(request.cookies.get(COOKIE_NAME))
+        by_token = bool(self.token and tok and hmac.compare_digest(tok, self.token))
+        if not (by_cookie or by_token):
+            return web.Response(status=403, text="Acesso negado. Entre com e-mail e senha no link do Jarvis.")
         ws = web.WebSocketResponse(max_msg_size=8 * 1024 * 1024, heartbeat=25)
         await ws.prepare(request)
         cid = secrets.token_hex(4)
@@ -460,13 +668,19 @@ def remote_play_file(path):
 
 
 if __name__ == "__main__":
-    # teste rapido: sobe o servidor local com callbacks de eco e mostra o link
-    def _tr(pcm):
-        return "teste"
-    def _cmd(text):
-        return None
-    srv = start_phone_server(port=8765, cloudflare=("--cloudflare" in sys.argv), transcribe_cb=_tr, command_cb=_cmd)
-    print("local:", "http://127.0.0.1:%d/?k=%s" % (srv.port, srv.token))
-    print("url file:", URL_FILE)
-    while True:
-        time.sleep(2)
+    if len(sys.argv) >= 4 and sys.argv[1] in ("setpass", "setlogin"):
+        set_credentials(sys.argv[2], sys.argv[3])
+        print("credenciais salvas em %s" % AUTH_FILE)
+    elif len(sys.argv) >= 2 and sys.argv[1] == "--setpass":
+        print("uso: python phone_server.py setpass <email> <senha>")
+    else:
+        # teste rapido: sobe o servidor local com callbacks de eco e mostra o link
+        def _tr(pcm):
+            return "teste"
+        def _cmd(text):
+            return None
+        srv = start_phone_server(port=8765, cloudflare=("--cloudflare" in sys.argv), transcribe_cb=_tr, command_cb=_cmd)
+        print("local:", "http://127.0.0.1:%d/" % srv.port)
+        print("url file:", URL_FILE)
+        while True:
+            time.sleep(2)
