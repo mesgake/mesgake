@@ -176,7 +176,32 @@
   var wantConnected = false, closingByUs = false, reconnectTimer = null, reconnectAttempts = 0;
   var playChain = Promise.resolve(), nextPlay = 0;
   var lastPong = 0;
+  var wakeLock = null;
   var talkBtn = $('talkBtn'), hangBtn = $('hangBtn');
+
+  /* mantem a tela acesa durante a chamada: evita o navegador congelar a pagina (e o audio chegar atrasado) */
+  function keepAwake() {
+    try {
+      if (!('wakeLock' in navigator) || document.visibilityState !== 'visible' || wakeLock) return;
+      navigator.wakeLock.request('screen').then(function (wl) {
+        wakeLock = wl;
+        try { wl.addEventListener('release', function () { wakeLock = null; }); } catch (e) {}
+      }).catch(function () { wakeLock = null; });
+    } catch (e) {}
+  }
+  function releaseWake() { try { if (wakeLock) wakeLock.release(); } catch (e) {} wakeLock = null; }
+  function blip(freq) {
+    try {
+      if (!ctx) return;
+      var o = ctx.createOscillator(), g = ctx.createGain();
+      o.type = 'sine'; o.frequency.value = freq || 920;
+      g.gain.setValueAtTime(0.0001, ctx.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.07, ctx.currentTime + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.16);
+      o.connect(g); g.connect(ctx.destination);
+      o.start(); o.stop(ctx.currentTime + 0.18);
+    } catch (e) {}
+  }
 
   var TALK_MAIN = {
     offline: ['CONECTAR AO JARVIS', 'toque para iniciar'],
@@ -311,6 +336,7 @@
       if (ws !== sock) return;
       reconnectAttempts = 0; lastPong = Date.now();
       nextPlay = 0; playChain = Promise.resolve();
+      keepAwake();
       setState('ready');
       setReply('Pode falar, chefe. Estou ouvindo.', false);
       try { sock.send(JSON.stringify({ type: 'ping' })); } catch (e) {}
@@ -373,7 +399,7 @@
       if (state !== 'speaking') setReply(m.text || '...', true);
       return;
     }
-    if (m.type === 'you_said') { setSaid(m.text || ''); return; }
+    if (m.type === 'you_said') { setSaid(m.text || ''); blip(980); return; }
     if (m.type === 'error') {
       setReply(m.text || 'Tive um problema aqui.', false);
       if (state === 'waiting' || state === 'speaking') setState('ready');
@@ -386,6 +412,8 @@
   }
 
   function queueAudio(buf) {
+    // novo trecho de resposta vindo do Jarvis: se nao estavamos falando, zera a agenda de audio
+    if (state !== 'speaking') nextPlay = 0;
     setState('speaking');
     setReply('', false);
     playChain = playChain.then(function () { return decodeAndPlay(buf); }).catch(function (e) { console.warn('audio', e); setState('ready'); });
@@ -416,14 +444,23 @@
   /* ---------- gravacao (segurar para falar) ---------- */
   function canRecord() { return state === 'ready' && ws && ws.readyState === 1; }
 
+  var releaseTimer = null;
   function startRec(e) {
     if (e && e.preventDefault) e.preventDefault();
     if (!wantConnected) { connectUser(); return; }
     if (!canRecord()) return;
+    if (releaseTimer) { clearTimeout(releaseTimer); releaseTimer = null; }
     chunks = []; rec = true;
     setReply('Ouvindo você...', true);
     setState('recording');
     try { talkBtn.setPointerCapture && e && e.pointerId !== undefined && talkBtn.setPointerCapture(e.pointerId); } catch (err) {}
+  }
+
+  function releaseRec(e) {
+    // espera um tiquinho antes de parar: garante que o ultimo buffer de audio (fim da frase) seja capturado
+    if (!rec || releaseTimer) return;
+    if (e && e.preventDefault) e.preventDefault();
+    releaseTimer = setTimeout(function () { releaseTimer = null; stopRec(e); }, 130);
   }
 
   function stopRec(e) {
@@ -435,6 +472,13 @@
     for (var i = 0; i < chunks.length; i++) { merged.set(chunks[i], off); off += chunks[i].length; }
     chunks = [];
     if (total / inRate < 0.4) { setState('ready'); setReply('Muito curto. Segure o botão e fale.', false); return; }
+    // normaliza o volume da fala (voz baixa/longe do mic fica mais clara pro Whisper)
+    var peak = 0;
+    for (var k = 0; k < merged.length; k++) { var av = Math.abs(merged[k]); if (av > peak) peak = av; }
+    if (peak > 0.004 && peak < 0.6) {
+      var gain = Math.min(6, 0.8 / peak);
+      for (var k2 = 0; k2 < merged.length; k2++) merged[k2] *= gain;
+    }
     var ds = downsample(merged, inRate, 16000);
     var i16 = new Int16Array(ds.length);
     for (var j = 0; j < ds.length; j++) { var s = Math.max(-1, Math.min(1, ds[j])); i16[j] = s < 0 ? s * 0x8000 : s * 0x7FFF; }
@@ -463,7 +507,7 @@
   /* ---------- desconectar manualmente ---------- */
   function hangUp() {
     wantConnected = false; rec = false; chunks = [];
-    closeWS(); stopMic();
+    closeWS(); stopMic(); releaseWake();
     nextPlay = 0; playChain = Promise.resolve();
     setSaid(''); setReply('Desconectado. Toque em conectar quando quiser chamar o Jarvis.', false);
     setState('offline');
@@ -476,9 +520,9 @@
     if (state === 'reconnecting') { e.preventDefault(); reconnectAttempts = 0; scheduleReconnect(); return; }
     if (state === 'ready') startRec(e);
   });
-  talkBtn.addEventListener('pointerup', function (e) { if (rec) stopRec(e); });
-  talkBtn.addEventListener('pointercancel', function (e) { if (rec) stopRec(e); });
-  talkBtn.addEventListener('lostpointercapture', function (e) { if (rec) stopRec(e); });
+  talkBtn.addEventListener('pointerup', function (e) { if (rec) releaseRec(e); });
+  talkBtn.addEventListener('pointercancel', function (e) { if (rec) releaseRec(e); });
+  talkBtn.addEventListener('lostpointercapture', function (e) { if (rec) releaseRec(e); });
   talkBtn.addEventListener('contextmenu', function (e) { e.preventDefault(); });
   hangBtn.addEventListener('click', hangUp);
   window.addEventListener('beforeunload', function () { closingByUs = true; if (ws) { try { ws.close(); } catch (e) {} } });
@@ -495,11 +539,13 @@
 
   document.addEventListener('visibilitychange', function () {
     if (document.visibilityState === 'visible' && wantConnected) {
+      keepAwake();
       if (!ws || ws.readyState > 1) { if (!reconnectTimer) scheduleReconnect(); }
       try { if (ctx && ctx.state === 'suspended') ctx.resume(); } catch (e) {}
     }
   });
   window.addEventListener('online', function () { if (wantConnected && (!ws || ws.readyState > 1)) scheduleReconnect(); });
+  window.addEventListener('pagehide', function () { releaseWake(); });
 
   /* ---------- onda ---------- */
   var waveCv = $('wave'), wctx = waveCv ? waveCv.getContext('2d') : null;

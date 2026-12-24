@@ -976,6 +976,31 @@ def split_compound(command):
     return partes
 
 
+_INTERJ_LEAD = re.compile(
+    r"^(?:(?:ah|eh|h[a\u00e3]|hum+|tipo|ent[\u00e3a]o|olha|olhe|oh|[o\u00f3]|poxa|p[o\u00f4]|nossa|meu deus|cara|mano|v[\u00e9e]i|velho|"
+    r"porra|caralho|merda|cacete|t[\u00f4o]|t[\u00e1a])(?:[\s,.!?;:\-]+|$))+", re.I)
+_INTERJ_TAIL = re.compile(
+    r"(?:[\s,]+(?:cara|mano|v[\u00e9e]i|velho|ent[\u00e3a]o|t[\u00e1a]|ok|okay|beleza|n[\u00e9e]|entendeu|por favor))+[\s.!?]*$", re.I)
+
+
+def _strip_interjections(text):
+    """'Ah, entao, pausa a musica, cara' -> 'pausa a musica'. Nao mexe em 'nao'/'sim' nem esvazia a frase."""
+    t = str(text or "").strip()
+    if not t:
+        return t
+    m = _INTERJ_LEAD.match(t)
+    if m and m.end() < len(t):
+        rest = t[m.end():].strip()
+        if len(normalize(rest)) >= 2:
+            t = rest
+    m2 = _INTERJ_TAIL.search(t)
+    if m2 and m2.start() > 0:
+        rest = t[:m2.start()].strip(" ,.!?;:-")
+        if len(normalize(rest)) >= 2:
+            t = rest
+    return t
+
+
 def apply_aliases(command):
     """Troca o que voce fala pelo comando que voce quer (apelidos.json, editavel por voce)."""
     try:
@@ -3035,6 +3060,10 @@ def play_media(path, with_levels=True, captions=None, prog_base=0.0, prog_span=1
         import phone_server as _ph
         if _ph.remote_call_active() and _ph.remote_play_file(path):
             _MUTE_UNTIL = max(_MUTE_UNTIL, time.time() + 86400)
+            try:
+                debug("audio enviado ao telefone: %s" % os.path.basename(path))
+            except Exception:
+                pass
             return True
     except Exception as e:
         debug("envio de audio para o telefone falhou: %s" % e)
@@ -6619,7 +6648,7 @@ class Engine:
 
     def handle_transcript(self, text, source="microfone"):
         """Processa a fala transcrita. Retorna 'exit' se deve encerrar."""
-        command = apply_aliases(strip_wake_phrase(text))
+        command = apply_aliases(_strip_interjections(strip_wake_phrase(text)))
         # correcao ("nao, eu quero que voce abra X"): vale o pedido, nao a negacao
         command = re.sub(r"^\s*(não|nao)[,\s]+(não[,\s]+)?(eu quero (que )?(você|voce)\s+|eu quero\s+)?", "", command or "", flags=re.I).strip() or command
         if not command:
@@ -7570,7 +7599,7 @@ class Engine:
             dur = len(audio) / SR
             debug("Comando gravado: %.1fs, rms=%d" % (dur, self.rms(audio)))
             try:
-                text = self.transcribe(audio, self.small, beam=1)
+                text = self.transcribe(audio, self.small, beam=1, hotwords=CFG.get("whisper_hotwords"))
             except Exception:
                 log("Erro STT: %s" % traceback.format_exc().replace("\n", " | "))
                 text = ""
@@ -7633,7 +7662,7 @@ class Engine:
         dur = len(audio) / SR
         debug("follow-up gravado: %.1fs, rms=%d" % (dur, self.rms(audio)))
         try:
-            text = self.transcribe(audio, self.small, beam=1)
+            text = self.transcribe(audio, self.small, beam=1, hotwords=CFG.get("whisper_hotwords"))
         except Exception:
             log("Erro STT follow-up: %s" % traceback.format_exc().replace("\n", " | "))
             text = ""
