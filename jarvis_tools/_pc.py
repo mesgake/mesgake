@@ -54,29 +54,79 @@ def media_control(action):
         "level": {"type": "integer", "minimum": 0, "maximum": 100},
         "delta": {"type": "integer"},
         "mute": {"type": "boolean"},
+        "toggle_mute": {"type": "boolean"},
     },
     "additionalProperties": False,
-}, "Ajusta o volume do sistema: aumenta, diminui ou muda o mudo. Use para 'aumenta o volume', 'abaixa o volume', 'muta o som'.")
-def set_volume(level=None, delta=None, mute=None):
+}, "Ajusta o volume GERAL do Windows: level 0-100 para um valor exato ('volume em 40%'), delta em pontos percentuais ('aumenta 10', 'diminui 15'), mute=true/false ('muta o som', 'tira o mudo') ou toggle_mute=true. Para um app so (ex.: Spotify) use app_volume.")
+def set_volume(level=None, delta=None, mute=None, toggle_mute=False):
     try:
         p = _pc()
-        if mute is not None:
-            p.mute_toggle()
-            return ok("Mudo alternado.", {"mute": bool(mute)})
-        if delta is not None:
-            if delta == 0:
-                return ok("Nada a mudar no volume.", {"delta": 0})
-            steps = max(1, min(50, int(round(abs(delta) / 10.0))))
-            if delta > 0:
-                p.volume_up(steps)
-                return ok("Volume aumentado.", {"steps": steps})
-            p.volume_down(steps)
-            return ok("Volume reduzido.", {"steps": steps})
-        if level is not None:
-            return fail("Volume absoluto ainda nao implementado; use 'aumenta' ou 'diminui'.")
-        return fail("Informe level, delta ou mute.")
+        info = p.system_volume_set(level=level, delta=delta, mute=mute, toggle_mute=bool(toggle_mute))
+        if not info:
+            return fail("Nao consegui acessar o volume geral do Windows.")
+        _ov_notify({"t": "vol", "app": "Windows", "level": float(info.get("volume", 0.0)),
+                    "muted": bool(info.get("mute"))})
+        if info.get("mute"):
+            return ok("Som do Windows no mudo (volume em %d%%)." % info.get("level", 0), info)
+        if mute is False:
+            return ok("Som do Windows de volta, em %d%%." % info.get("level", 0), info)
+        if delta is not None and int(delta) == 0 and level is None:
+            return ok("Nada a mudar no volume.", {"delta": 0})
+        return ok("Volume do Windows em %d%%." % info.get("level", 0), info)
     except Exception as e:
         return fail("Nao consegui ajustar o volume: %s" % e)
+
+
+def _ov_notify(obj):
+    """Avisa o overlay (UDP local) para mostrar uma animacao; nunca falha a ferramenta por isso."""
+    try:
+        import json
+        import socket
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.sendto(json.dumps(obj, ensure_ascii=False).encode("utf-8"), ("127.0.0.1", 50505))
+        finally:
+            s.close()
+    except Exception:
+        pass
+
+
+def _volume_detail(info, delta=None):
+    label = info.get("label") or "App"
+    if info.get("mute"):
+        return "%s no mudo (volume em %d%%)." % (label, info.get("level", 0))
+    if delta is not None and delta < 0:
+        return "%s em %d%%." % (label, info.get("level", 0))
+    if delta is not None and delta > 0:
+        return "%s em %d%%." % (label, info.get("level", 0))
+    return "%s com volume em %d%%." % (label, info.get("level", 0))
+
+
+@register("app_volume", {
+    "type": "object",
+    "properties": {
+        "app": {"type": "string"},
+        "level": {"type": "integer", "minimum": 0, "maximum": 100},
+        "delta": {"type": "integer"},
+        "mute": {"type": "boolean"},
+        "toggle_mute": {"type": "boolean"},
+    },
+    "required": ["app"],
+}, "Ajusta o volume SO de um aplicativo, sem mudar o volume geral do PC. Ex.: 'abaixa o Spotify' (app='spotify', delta=-10), 'deixa o Spotify em 30%' (level=30), 'muta o Spotify' (mute=true), 'desmuta o Spotify' (mute=false). Apps: spotify, discord, whatsapp, navegador.")
+def app_volume(app="spotify", level=None, delta=None, mute=None, toggle_mute=False):
+    try:
+        p = _pc()
+        name = str(app or "spotify")
+        if delta is not None and level is None and mute is None and not toggle_mute and int(delta) == 0:
+            return ok("Nada a mudar no volume do app.", {"delta": 0})
+        info = p.app_volume_set(name, level=level, delta=delta, mute=mute, toggle_mute=bool(toggle_mute))
+        if not info:
+            return fail("Nao achei %s aberto ou tocando agora; o volume por app precisa de uma sessao de audio ativa." % name.title())
+        _ov_notify({"t": "vol", "app": info.get("label") or name.title(),
+                    "level": float(info.get("volume", 0.0)), "muted": bool(info.get("mute"))})
+        return ok(_volume_detail(info, delta), info)
+    except Exception as e:
+        return fail("Nao consegui ajustar o volume so do app: %s" % e)
 
 
 @register("open_app", {

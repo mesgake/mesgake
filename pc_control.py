@@ -253,6 +253,171 @@ def mute_toggle():
     press_key("volumemute")
 
 
+# ----------------------------------------------------------------------------
+# Volume GERAL do Windows em porcentagem (Core Audio / pycaw)
+# ----------------------------------------------------------------------------
+def _system_endpoint():
+    from pycaw.pycaw import AudioUtilities
+    return AudioUtilities.GetSpeakers().EndpointVolume
+
+
+def system_volume_get():
+    """Estado atual do volume geral: {label, level (0-100), volume (0..1), mute}."""
+    try:
+        ev = _system_endpoint()
+        vol = max(0.0, min(1.0, float(ev.GetMasterVolumeLevelScalar())))
+        return {"label": "Windows", "level": int(round(vol * 100)), "volume": vol, "mute": bool(ev.GetMute())}
+    except Exception as e:
+        debug_volume_error(e)
+        return None
+
+
+def debug_volume_error(e):
+    try:
+        with open(os.path.join(TMP, "volume_erro.log"), "a", encoding="utf-8") as f:
+            f.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), e))
+    except Exception:
+        pass
+
+
+def system_volume_set(level=None, delta=None, mute=None, toggle_mute=False):
+    """Ajusta o volume geral do Windows. level 0-100 (absoluto), delta em pontos percentuais, mute/toggle."""
+    try:
+        ev = _system_endpoint()
+    except Exception as e:
+        debug_volume_error(e)
+        return None
+    cur = max(0.0, min(1.0, float(ev.GetMasterVolumeLevelScalar())))
+    want_vol = (level is not None) or (delta is not None)
+    want_mute = (mute is not None) or bool(toggle_mute)
+    if not want_vol and not want_mute:
+        return system_volume_get()
+    if want_vol:
+        if level is not None:
+            new_vol = max(0.0, min(1.0, float(level) / 100.0))
+        else:
+            new_vol = max(0.0, min(1.0, cur + float(delta) / 100.0))
+        ev.SetMasterVolumeLevelScalar(float(new_vol), None)
+        if new_vol > 0.0:
+            ev.SetMute(0, None)
+    if want_mute:
+        cur_mute = False if (want_vol and level is not None and float(level) > 0) else bool(ev.GetMute())
+        if want_vol and delta is not None and level is None:
+            cur_mute = bool(ev.GetMute())
+        new_mute = (not cur_mute) if toggle_mute else bool(mute)
+        ev.SetMute(1 if new_mute else 0, None)
+    return system_volume_get()
+
+
+# ----------------------------------------------------------------------------
+# Volume POR APLICATIVO (Windows Core Audio / pycaw): mexe so na sessao do app
+# ----------------------------------------------------------------------------
+_APP_AUDIO_LABELS = {
+    "spotify": ("Spotify", ("spotify.exe",)),
+    "discord": ("Discord", ("discord.exe",)),
+    "whatsapp": ("WhatsApp", ("whatsapp.exe",)),
+    "opera": ("Opera GX", ("opera.exe",)),
+    "opera gx": ("Opera GX", ("opera.exe",)),
+    "chrome": ("Chrome", ("chrome.exe",)),
+    "navegador": ("Navegador", ("opera.exe", "chrome.exe", "msedge.exe", "brave.exe", "firefox.exe")),
+    "navegador web": ("Navegador", ("opera.exe", "chrome.exe", "msedge.exe", "brave.exe", "firefox.exe")),
+    "edge": ("Edge", ("msedge.exe",)),
+}
+
+
+def _app_audio_key(name):
+    q = (name or "spotify").strip().lower()
+    for k in sorted(_APP_AUDIO_LABELS.keys(), key=len, reverse=True):
+        if k in q:
+            return k
+    return q
+
+
+def _app_audio_sessions(name):
+    """Lista as sessoes de audio do app (ex.: Spotify.exe), sem tocar em outras."""
+    label, exes = _APP_AUDIO_LABELS.get(_app_audio_key(name), ((name or "").strip().title() or "App", ("%s.exe" % _app_audio_key(name),)))
+    try:
+        from pycaw.pycaw import AudioUtilities
+    except Exception as e:
+        raise RuntimeError("pycaw indisponivel: %s" % e)
+    out = []
+    for sess in AudioUtilities.GetAllSessions():
+        try:
+            proc = sess.Process
+            if proc is None:
+                continue
+            nm = (proc.name() or "").lower()
+            if any(ex == nm or ex in nm for ex in exes):
+                out.append(sess)
+        except Exception:
+            continue
+    return label, out
+
+
+def _pick_audio_session(sessions):
+    for sess in sessions:
+        try:
+            if int(getattr(sess, "State", 0) or 0) == 1:
+                return sess
+        except Exception:
+            pass
+    return sessions[0] if sessions else None
+
+
+def app_volume_get(name="spotify"):
+    """Devolve {label, level (0-100), volume (0..1), mute, process} ou None se o app nao tem sessao."""
+    label, sessions = _app_audio_sessions(name)
+    sess = _pick_audio_session(sessions)
+    if sess is None:
+        return None
+    sv = sess.SimpleAudioVolume
+    vol = max(0.0, min(1.0, float(sv.GetMasterVolume())))
+    try:
+        proc_name = sess.Process.name() if sess.Process else ""
+    except Exception:
+        proc_name = ""
+    return {"app": name, "label": label, "level": int(round(vol * 100)), "volume": vol,
+            "mute": bool(sv.GetMute()), "process": proc_name, "sessions": len(sessions)}
+
+
+def app_volume_set(name="spotify", level=None, delta=None, mute=None, toggle_mute=False):
+    """Ajusta SO o volume do app. level 0-100, delta em pontos percentuais, mute bool ou toggle_mute.
+
+    Devolve o estado novo (como app_volume_get) ou None se o app nao estiver com sessao de audio."""
+    label, sessions = _app_audio_sessions(name)
+    if not sessions:
+        return None
+    active = _pick_audio_session(sessions)
+    sv_active = active.SimpleAudioVolume
+    cur = max(0.0, min(1.0, float(sv_active.GetMasterVolume())))
+    want_vol = (level is not None) or (delta is not None)
+    want_mute = (mute is not None) or bool(toggle_mute)
+    if not want_vol and not want_mute:
+        return app_volume_get(name)
+    if want_vol:
+        if level is not None:
+            new_vol = max(0.0, min(1.0, float(level) / 100.0))
+        else:
+            new_vol = max(0.0, min(1.0, cur + float(delta) / 100.0))
+        for sess in sessions:
+            try:
+                sess.SimpleAudioVolume.SetMasterVolume(float(new_vol), None)
+                if new_vol > 0.0:
+                    sess.SimpleAudioVolume.SetMute(0, None)
+            except Exception:
+                pass
+    if want_mute:
+        # se acabou de mudar o volume, o estado de mute pode ter sido limpo acima
+        cur_mute = False if (want_vol and level is not None and float(level) > 0) else bool(sv_active.GetMute())
+        new_mute = (not cur_mute) if toggle_mute else bool(mute)
+        for sess in sessions:
+            try:
+                sess.SimpleAudioVolume.SetMute(1 if new_mute else 0, None)
+            except Exception:
+                pass
+    return app_volume_get(name)
+
+
 def _media_debounce():
     try:
         return max(0.2, float(os.environ.get("JARVIS_MEDIA_DEBOUNCE", "1.0")))

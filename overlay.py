@@ -367,6 +367,7 @@ class Overlay(QWidget):
         self.info_headline = ""
         self.info_index = 0
         self.info_total = 0
+        self.info_services = {}
         self.info_anim_t0 = -10.0
         self.media = []
         self.media_images = {}           # idx -> QImage (grade de fotos)
@@ -407,6 +408,15 @@ class Overlay(QWidget):
         self._cap_seen = ""
         self._cap_t = 0.0
         self._level_smooth = 0.0
+
+        # HUD de volume por aplicativo (Spotify etc.)
+        self.vol_app = "Spotify"
+        self.vol_target = 1.0
+        self.vol_disp = 1.0
+        self.vol_muted = False
+        self.vol_show_until = 0.0
+        self.vol_anim = 0.0
+        self.vol_spawn = -10.0
 
         self._timer_interval = 16
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -461,6 +471,7 @@ class Overlay(QWidget):
         self.info_headline = ""
         self.info_index = 0
         self.info_total = 0
+        self.info_services = {}
 
     def add_marker(self, label, who, stage):
         desired = float(N_BARS - 1)
@@ -698,6 +709,7 @@ class Overlay(QWidget):
             self.info_kind = str(msg.get("kind", "") or "")
             self.info_source = str(msg.get("source", "") or "")
             self.info_headline = str(msg.get("headline", "") or "")
+            self.info_services = msg.get("services") if isinstance(msg.get("services"), dict) else {}
             try:
                 self.info_index = int(msg.get("index") or 0)
             except Exception:
@@ -751,6 +763,15 @@ class Overlay(QWidget):
                     pass
             self.cap_active = "jarvis"
             self.last_activity = now
+        elif t == "vol":
+            self.vol_app = str(msg.get("app") or "Spotify").strip() or "Spotify"
+            try:
+                self.vol_target = max(0.0, min(1.0, float(msg.get("level", 0.0))))
+            except Exception:
+                self.vol_target = 0.0
+            self.vol_muted = bool(msg.get("muted", False))
+            self.vol_show_until = now + 3.6
+            self.vol_spawn = now
         elif t == "reset":
             self.reset_session()
             self.expanded = False
@@ -825,13 +846,23 @@ class Overlay(QWidget):
         elif self.listen_anim > ltarget:
             self.listen_anim = max(ltarget, self.listen_anim - lspeed * dt)
 
+        # HUD de volume do app: aparece, o nivel desliza suave e some sozinho
+        vtarget = 1.0 if now < self.vol_show_until else 0.0
+        vspeed = 8.5 if vtarget > self.vol_anim else 5.0
+        if self.vol_anim < vtarget:
+            self.vol_anim = min(vtarget, self.vol_anim + vspeed * dt)
+        elif self.vol_anim > vtarget:
+            self.vol_anim = max(vtarget, self.vol_anim - vspeed * dt)
+        self.vol_disp += (self.vol_target - self.vol_disp) * min(1.0, dt * 7.5)
+
         visible = (self.expanded or self.anim > 0.001 or self.listen_anim > 0.001
-                   or want_listen or self.thinking_anim > 0.001 or self.thinking_show)
+                   or want_listen or self.thinking_anim > 0.001 or self.thinking_show
+                   or self.vol_anim > 0.001)
 
         # ---- alvo da pildora/card (Dynamic Island) ----
         if self.anim > 0.01:
             if self.info_mode:
-                tw, th = 860.0, (520.0 if (self.media or self.info_kind == "news") else 356.0)
+                tw, th = 860.0, (520.0 if (self.media or self.info_kind in ("news", "messages")) else 356.0)
             else:
                 tw, th = 680.0, 176.0
         elif self.thinking_anim > 0.01:
@@ -952,7 +983,8 @@ class Overlay(QWidget):
 
     # ------------------------------------------------------------------ desenho
     def paintEvent(self, event):
-        if self.anim <= 0.001 and self.thinking_anim <= 0.001 and self.listen_anim <= 0.001:
+        if (self.anim <= 0.001 and self.thinking_anim <= 0.001 and self.listen_anim <= 0.001
+                and self.vol_anim <= 0.001):
             return
         p = QPainter(self)
         p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing | QPainter.SmoothPixmapTransform)
@@ -969,9 +1001,95 @@ class Overlay(QWidget):
             self._paint_island_thinking(p, rect, t, max(0.0, min(1.0, self.thinking_anim * 1.15)))
         elif self.listen_anim > 0.01:
             self._paint_island_listen(p, rect, t, max(0.0, min(1.0, self.listen_anim * 1.15)))
+        elif self.vol_anim > 0.001:
+            self._paint_volume_hud(p, t, max(0.0, min(1.0, self.vol_anim)))
         p.end()
 
     # ================================================================== Dynamic Island
+    def _paint_volume_hud(self, p, t, a):
+        """HUD de vidro do volume SO do app (ex.: Spotify): icone, barra que desliza e porcentagem."""
+        e = ease_out_cubic(max(0.0, min(1.0, a)))
+        w, h = 480.0, 58.0
+        x = (W - w) / 2.0
+        y = 4.0 - (1.0 - e) * 8.0
+        rect = QRectF(x, y, w, h)
+        self._island_shell(p, rect, t, e, "vol")
+        p.setOpacity(e)
+        muted = bool(self.vol_muted)
+        disp = max(0.0, min(1.0, float(self.vol_disp)))
+        pct = int(round(disp * 100.0))
+        # esfera do app (verde Spotify) com nota musical desenhada
+        cx, cy, rr = x + 34.0, y + 29.0, 15.5
+        icon_col = "#5b6b66" if muted else "#1ed760"
+        p.setPen(Qt.NoPen)
+        p.setBrush(qcolor(icon_col, 245))
+        p.drawEllipse(QPointF(cx, cy), rr, rr)
+        # pulso de entrada ao redor do icone
+        age = t - (self.vol_spawn - self._fps_t0)
+        if 0.0 <= age < 0.65:
+            k = age / 0.65
+            pen = QPen(qcolor("#1ed760", int(150 * (1.0 - k) * e)), 2.0)
+            p.setPen(pen)
+            p.setBrush(Qt.NoBrush)
+            p.drawEllipse(QPointF(cx, cy), rr + 2.0 + k * 18.0, rr + 2.0 + k * 18.0)
+        # nota musical branca
+        p.setPen(qcolor("#f4fff8", 250 if not muted else 150))
+        f_note = QFont("Segoe UI Symbol", 15)
+        f_note.setBold(True)
+        p.setFont(f_note)
+        p.drawText(QRectF(cx - 13, cy - 15, 26, 30), Qt.AlignCenter, "\u266b")
+        # nome do app + subtitulo
+        f_app = QFont("Segoe UI Semibold", 11)
+        p.setFont(f_app)
+        p.setPen(qcolor("#f4f9ff", int(242 * e)))
+        p.drawText(QRectF(x + 58, y + 9, w - 150, 20), Qt.AlignVCenter | Qt.AlignLeft, self.vol_app[:24])
+        f_sub = QFont("Segoe UI Semibold", 7)
+        f_sub.setLetterSpacing(QFont.AbsoluteSpacing, 1.5)
+        p.setFont(f_sub)
+        p.setPen(qcolor("#ff8fa3" if muted else LIME_SOFT, int((225 if muted else 170) * e)))
+        p.drawText(QRectF(x + 59, y + 27, w - 170, 14), Qt.AlignVCenter | Qt.AlignLeft,
+                   "NO MUDO" if muted else "VOLUME DO APP")
+        # barra de volume
+        bx, by, bw, bh = x + 58.0, y + 39.0, w - 58.0 - 112.0, 7.0
+        p.setPen(Qt.NoPen)
+        p.setBrush(qcolor("#ffffff", int(30 * e)))
+        p.drawRoundedRect(QRectF(bx, by, bw, bh), 3.5, 3.5)
+        fill_w = max(0.0, min(bw, bw * disp))
+        if fill_w > 0.5:
+            g = QLinearGradient(bx, 0, bx + max(8.0, fill_w), 0)
+            if muted:
+                g.setColorAt(0.0, qcolor("#7b8798", int(210 * e)))
+                g.setColorAt(1.0, qcolor("#aab3c5", int(210 * e)))
+            else:
+                g.setColorAt(0.0, qcolor("#1ed760", int(245 * e)))
+                g.setColorAt(0.55, qcolor("#5fe3b0", int(245 * e)))
+                g.setColorAt(1.0, qcolor(LIME_SOFT, int(250 * e)))
+            p.setBrush(g)
+            p.drawRoundedRect(QRectF(bx, by, fill_w, bh), 3.5, 3.5)
+            # knob (bolinha) na ponta da barra
+            if not muted:
+                kx = bx + fill_w
+                p.setBrush(qcolor("#f6fffb", int(245 * e)))
+                p.setPen(QPen(qcolor("#1ed760", int(235 * e)), 1.6))
+                p.drawEllipse(QPointF(kx, by + bh / 2.0), 5.0, 5.0)
+            else:
+                # tracinho de mudo no meio da barra
+                p.setPen(QPen(qcolor("#ffffff", int(160 * e)), 1.6))
+                p.drawLine(QPointF(bx + bw * 0.5 - 4, by + bh / 2.0), QPointF(bx + bw * 0.5 + 4, by + bh / 2.0))
+        # porcentagem (ou MUDO) a direita
+        if muted:
+            f_pct = QFont("Segoe UI Semibold", 10)
+            f_pct.setLetterSpacing(QFont.AbsoluteSpacing, 1.2)
+            p.setFont(f_pct)
+            p.setPen(qcolor("#aab3c5", int(235 * e)))
+            p.drawText(QRectF(x + w - 104, y + 31, 84, 24), Qt.AlignVCenter | Qt.AlignRight, "MUDO")
+        else:
+            f_pct = QFont("Segoe UI Semibold", 16)
+            p.setFont(f_pct)
+            p.setPen(qcolor("#f4f9ff", int(242 * e)))
+            p.drawText(QRectF(x + w - 104, y + 29, 84, 26), Qt.AlignVCenter | Qt.AlignRight, "%d%%" % pct)
+        p.setOpacity(1.0)
+
     def _wrap_lines(self, text, font, max_w, max_lines):
         fm = QFontMetrics(font)
         words = str(text or "").split()
@@ -1322,6 +1440,13 @@ class Overlay(QWidget):
         p.drawImage(target, img, QRectF(sx, sy, sw, sh))
         p.restore()
 
+    @staticmethod
+    def _is_server_row(it, servers):
+        try:
+            return any(s is it or (s.get("name") == it.get("name") and s.get("preview") == it.get("preview")) for s in (servers or []))
+        except Exception:
+            return False
+
     def _draw_news_backdrop(self, p, mrect, t, a, enter=1.0):
         """Fundo animado de telejornal para noticia sem imagem (grade, brilhos, aneis e faixa)."""
         x, y, w, h = mrect.x(), mrect.y(), mrect.width(), mrect.height()
@@ -1396,7 +1521,265 @@ class Overlay(QWidget):
             p.drawRect(QRectF(bx, y, 210, h))
         p.restore()
 
+    def _paint_messages_info(self, p, rect, t, a):
+        """Cartao de mensagens nao lidas: 3 colunas (WhatsApp, Instagram, Discord) com entrada animada."""
+        self._island_shell(p, rect, t, a, "info")
+        x, y, w, h = rect.x(), rect.y(), rect.width(), rect.height()
+        p.setOpacity(a)
+        # cabecalho no mesmo estilo do cartao de info
+        self._draw_orb_avatar(p, x + 46, y + 36, 14.0, t, a, 0.6)
+        title = (self.info_title or "Mensagens").strip()
+        f_title = QFont("Segoe UI Semibold", 11)
+        tlines = self._wrap_lines(title, f_title, w - 300, 1)
+        p.setFont(f_title)
+        p.setPen(qcolor("#f4f9ff", int(242 * a)))
+        p.drawText(QRectF(x + 70, y + 17, w - 300, 20), Qt.AlignVCenter | Qt.AlignLeft, tlines[0] if tlines else "Mensagens")
+        f_sub = QFont("Segoe UI Semibold", 7)
+        f_sub.setLetterSpacing(QFont.AbsoluteSpacing, 1.7)
+        p.setFont(f_sub)
+        dot_a = 135 + int(110 * (0.5 + 0.5 * math.sin(t * 5.2)))
+        p.setPen(Qt.NoPen)
+        p.setBrush(qcolor(LIME, int(dot_a * a)))
+        p.drawEllipse(QPointF(x + 76, y + 47), 3.0, 3.0)
+        p.setPen(qcolor(LIME, int(215 * a)))
+        p.drawText(QRectF(x + 85, y + 38, 130, 16), Qt.AlignVCenter | Qt.AlignLeft, "AO VIVO")
+        p.setPen(qcolor(LIME_SOFT, int(120 * a)))
+        p.drawText(QRectF(x + 140, y + 38, 170, 16), Qt.AlignVCenter | Qt.AlignLeft, "MENSAGEIRO")
+        fh = QFont("Segoe UI Semibold", 10)
+        p.setFont(fh)
+        p.setPen(qcolor("#eaf6ff", int(215 * a)))
+        p.drawText(QRectF(x + w - 118, y + 18, 86, 20), Qt.AlignVCenter | Qt.AlignRight, time.strftime("%H:%M"))
+        p.drawText(QRectF(x + w - 118, y + 36, 86, 14), Qt.AlignVCenter | Qt.AlignRight, time.strftime("%d/%m"))
+        vals_h = self._levels(10, t, 0.85)
+        self._draw_eq(p, x + w - 232, y + 22, 92, 28, vals_h, a, glow=False)
+
+        age = max(0.0, t - float(self.info_anim_t0 or -10.0))
+        services = self.info_services if isinstance(self.info_services, dict) else {}
+        specs = (("whatsapp", "WhatsApp", "#25d366", "W"),
+                 ("instagram", "Instagram", "#f0508a", "I"),
+                 ("discord", "Discord", "#7b8cff", "D"))
+        gap = 12.0
+        margin = 24.0
+        cw = (w - 2.0 * margin - gap * 2.0) / 3.0
+        top = y + 68.0
+        ch = h - 68.0 - 54.0
+        for idx, (key, label, color, glyph) in enumerate(specs):
+            st = services.get(key) or {}
+            ce = ease_out_cubic(max(0.0, min(1.0, (age - idx * 0.11) / 0.50)))
+            cx = x + margin + idx * (cw + gap)
+            cy = top + (1.0 - ce) * 18.0
+            p.save()
+            p.setOpacity(max(0.0, min(1.0, a * (0.15 + 0.85 * ce))))
+            card = QRectF(cx, cy, cw, ch)
+            bg = QLinearGradient(cx, cy, cx, cy + ch)
+            bg.setColorAt(0.0, qcolor("#111d35", 238))
+            bg.setColorAt(0.5, qcolor("#0a1326", 238))
+            bg.setColorAt(1.0, qcolor("#040811", 240))
+            p.setPen(Qt.NoPen)
+            p.setBrush(bg)
+            p.drawRoundedRect(card, 20, 20)
+            # brilho colorido do servico no topo
+            rg = QRadialGradient(QPointF(cx + cw * 0.86, cy + 8), cw * 0.92)
+            rg.setColorAt(0.0, qcolor(color, int(62 * a)))
+            rg.setColorAt(0.5, qcolor(color, int(18 * a)))
+            rg.setColorAt(1.0, qcolor(color, 0))
+            p.setBrush(rg)
+            p.drawRoundedRect(card, 20, 20)
+            # borda de vidro
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(qcolor("#ffffff", int(26 * a)), 1.0))
+            p.drawRoundedRect(card.adjusted(0.5, 0.5, -0.5, -0.5), 19.5, 19.5)
+
+            items = list(st.get("items") or [])
+            servers = list(st.get("servers") or []) if key == "discord" else []
+            if key == "discord":
+                all_rows = items[:3] + servers
+                total = len(items) + len(servers)
+                sub_txt = ("%d com novidade" % total) if total == 1 else ("%d com novidades" % total if total > 1 else "Tudo em dia")
+                if total == 1:
+                    sub_txt = "1 com novidade"
+            else:
+                all_rows = items
+                total = sum(int(it.get("count") or 1) for it in items)
+                sub_txt = ("1 não lida" if total == 1 else ("%d não lidas" % total if total > 1 else "Tudo em dia"))
+            if not st:
+                sub_txt = "Não verifiquei"
+            elif not st.get("ok"):
+                sub_txt = "Não deu pra olhar"
+            rows = all_rows[:3]
+
+            # icone do servico + nome + subtitulo
+            icx, icy = cx + 32.0, cy + 31.0
+            p.setPen(Qt.NoPen)
+            p.setBrush(qcolor(color, int(240 * a)))
+            p.drawEllipse(QPointF(icx, icy), 15.0, 15.0)
+            f_ic = QFont("Segoe UI Semibold", 9)
+            p.setFont(f_ic)
+            p.setPen(qcolor("#061019", int(245 * a)))
+            p.drawText(QRectF(icx - 14, icy - 14, 28, 28), Qt.AlignCenter, glyph)
+            f_lbl = QFont("Segoe UI Semibold", 10)
+            p.setFont(f_lbl)
+            p.setPen(qcolor("#f5faff", int(242 * a)))
+            p.drawText(QRectF(cx + 54, cy + 14, cw - 96, 20), Qt.AlignVCenter | Qt.AlignLeft, label)
+            f_s = QFont("Segoe UI Semibold", 7)
+            p.setFont(f_s)
+            p.setPen(qcolor(color if (st and st.get("ok") and total > 0) else "#93a3ba", int(225 * a)))
+            p.drawText(QRectF(cx + 54, cy + 32, cw - 66, 16), Qt.AlignVCenter | Qt.AlignLeft, sub_txt)
+            # pilula de contagem
+            if st and st.get("ok") and total > 0:
+                badge_txt = str(total) if total < 1000 else ("%dk" % (total // 1000))
+                fb = QFont("Segoe UI Semibold", 8)
+                p.setFont(fb)
+                fm_b = QFontMetrics(fb)
+                bw = max(24.0, fm_b.horizontalAdvance(badge_txt) + 15.0)
+                brect = QRectF(cx + cw - bw - 14, cy + 17, bw, 22)
+                pulse = 0.5 + 0.5 * math.sin(t * 4.2 + idx)
+                p.setPen(Qt.NoPen)
+                p.setBrush(qcolor(color, int((205 + 35 * pulse) * a)))
+                p.drawRoundedRect(brect, 11, 11)
+                p.setPen(qcolor("#061019", int(250 * a)))
+                p.drawText(brect, Qt.AlignCenter, badge_txt)
+
+            # estado vazio / erro
+            if not st or not st.get("ok"):
+                msg = "Não verifiquei" if not st else (str(st.get("error") or "Não consegui olhar agora."))
+                err_lines = self._wrap_lines(msg, QFont("Segoe UI", 8), cw - 42, 4)
+                ecx, ecy = cx + cw / 2.0, cy + 164.0
+                p.setPen(QPen(qcolor("#ff8fa3", int(190 * a)), 1.8))
+                p.setBrush(qcolor("#ff8fa3", int(26 * a)))
+                p.drawEllipse(QPointF(ecx, ecy), 22.0, 22.0)
+                f_ex = QFont("Segoe UI Semibold", 17)
+                p.setFont(f_ex)
+                p.setPen(qcolor("#ffb3c1", int(235 * a)))
+                p.drawText(QRectF(ecx - 20, ecy - 22, 40, 40), Qt.AlignCenter, "!")
+                f_er = QFont("Segoe UI", 8)
+                p.setFont(f_er)
+                p.setPen(qcolor("#c9d5e6", int(220 * a)))
+                ey = ecy + 34.0
+                for ln in err_lines:
+                    p.drawText(QRectF(cx + 18, ey, cw - 36, 18), Qt.AlignHCenter | Qt.AlignVCenter, ln)
+                    ey += 17.0
+            elif not rows:
+                # tudo em dia: selinho de check desenhado
+                ecx, ecy = cx + cw / 2.0, cy + 166.0
+                p.setPen(Qt.NoPen)
+                p.setBrush(qcolor(color, int(30 * a)))
+                p.drawEllipse(QPointF(ecx, ecy), 33.0 + 2.0 * math.sin(t * 2.2 + idx), 33.0 + 2.0 * math.sin(t * 2.2 + idx))
+                p.setBrush(qcolor(color, int(225 * a)))
+                p.drawEllipse(QPointF(ecx, ecy), 24.0, 24.0)
+                pen = QPen(qcolor("#061019", int(250 * a)), 3.2)
+                pen.setCapStyle(Qt.RoundCap)
+                pen.setJoinStyle(Qt.RoundJoin)
+                p.setPen(pen)
+                p.setBrush(Qt.NoBrush)
+                path = QPainterPath()
+                path.moveTo(ecx - 10.5, ecy + 0.5)
+                path.lineTo(ecx - 2.5, ecy + 8.5)
+                path.lineTo(ecx + 11.0, ecy - 6.5)
+                p.drawPath(path)
+                f_ok = QFont("Segoe UI Semibold", 10)
+                p.setFont(f_ok)
+                p.setPen(qcolor("#dfe9f7", int(225 * a)))
+                p.drawText(QRectF(cx + 12, ecy + 44, cw - 24, 22), Qt.AlignCenter, "Tudo em dia")
+            else:
+                row_top = cy + 62.0
+                row_h = 92.0
+                row_gap = 8.0
+                for ri, it in enumerate(rows):
+                    re = ease_out_cubic(max(0.0, min(1.0, (age - idx * 0.11 - 0.17 - ri * 0.09) / 0.42)))
+                    if re <= 0.0:
+                        continue
+                    rx = cx + 12.0
+                    ry = row_top + ri * (row_h + row_gap) + (1.0 - re) * 12.0
+                    rw = cw - 24.0
+                    p.save()
+                    p.setOpacity(max(0.0, min(1.0, a * (0.15 + 0.85 * ce) * re)))
+                    rr = QRectF(rx, ry, rw, row_h)
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(qcolor("#ffffff", 14))
+                    p.drawRoundedRect(rr, 14, 14)
+                    p.setBrush(qcolor(color, 230))
+                    p.drawRoundedRect(QRectF(rx, ry + 16, 3.0, row_h - 32), 1.5, 1.5)
+                    # avatar com a inicial
+                    acx, acy = rx + 33.0, ry + 29.0
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(qcolor(color, 225))
+                    p.drawEllipse(QPointF(acx, acy), 16.0, 16.0)
+                    nm = str(it.get("name") or "?").strip()
+                    initial = (nm[:1] or "?").upper()
+                    f_av = QFont("Segoe UI Semibold", 10)
+                    p.setFont(f_av)
+                    p.setPen(qcolor("#061019", 245))
+                    p.drawText(QRectF(acx - 15, acy - 15, 30, 30), Qt.AlignCenter, initial)
+                    # nome + hora/contagem
+                    tag = str(it.get("time") or "").strip()
+                    cnt = int(it.get("count") or 1)
+                    if key == "discord" and self._is_server_row(it, servers) and cnt > 1:
+                        tag = "x%d" % cnt if cnt < 1000 else ("%dk" % (cnt // 1000))
+                    elif not tag and cnt > 1:
+                        tag = "x%d" % cnt
+                    tag_w = 0.0
+                    if tag:
+                        f_tag = QFont("Segoe UI Semibold", 7)
+                        p.setFont(f_tag)
+                        tag_w = min(rw - 92.0, QFontMetrics(f_tag).horizontalAdvance(tag) + 2.0)
+                        p.setPen(qcolor(color, int(225 * a)))
+                        p.drawText(QRectF(rx + rw - tag_w - 10, ry + 11, tag_w, 16), Qt.AlignVCenter | Qt.AlignRight, tag)
+                    f_nm = QFont("Segoe UI Semibold", 9)
+                    p.setFont(f_nm)
+                    fm_nm = QFontMetrics(f_nm)
+                    name_w = max(30.0, rw - 66.0 - tag_w - (8.0 if tag else 0.0))
+                    p.setPen(qcolor("#f3f9ff", int(242 * a)))
+                    p.drawText(QRectF(rx + 56, ry + 9, name_w, 20), Qt.AlignVCenter | Qt.AlignLeft,
+                               fm_nm.elidedText(nm, Qt.ElideRight, int(name_w)))
+                    # previa (2 linhas)
+                    pv = str(it.get("preview") or "").strip() or "Nova mensagem"
+                    f_pv = QFont("Segoe UI", 8)
+                    plines = self._wrap_lines(pv, f_pv, rw - 68, 2)
+                    p.setFont(f_pv)
+                    p.setPen(qcolor("#c9d6e8", int(222 * a)))
+                    py = ry + 33.0
+                    for ln in plines:
+                        p.drawText(QRectF(rx + 56, py, rw - 66, 18), Qt.AlignVCenter | Qt.AlignLeft, ln)
+                        py += 17.0
+                    p.restore()
+                extra = len(all_rows) - 3
+                if extra > 0:
+                    f_more = QFont("Segoe UI Semibold", 7)
+                    p.setFont(f_more)
+                    p.setPen(qcolor(color, int(220 * a)))
+                    p.drawText(QRectF(cx + 16, cy + ch - 28, cw - 32, 18), Qt.AlignVCenter | Qt.AlignLeft,
+                               "+ %d outra%s" % (extra, "s" if extra > 1 else ""))
+            p.restore()
+
+        # rodape: equalizador + faixa de progresso
+        fy = y + h - 30.0
+        vals_f = self._levels(36, t, 0.9)
+        self._draw_eq(p, x + 30, fy - 9, 220, 20, vals_f, a, glow=False)
+        f_ft = QFont("Segoe UI Semibold", 7)
+        f_ft.setLetterSpacing(QFont.AbsoluteSpacing, 1.6)
+        p.setFont(f_ft)
+        p.setPen(qcolor(LIME_SOFT, int(170 * a)))
+        p.drawText(QRectF(x + 262, fy - 9, 200, 18), Qt.AlignVCenter | Qt.AlignLeft, "NÃO LIDAS AGORA")
+        pb_x, pb_w = x + 462.0, w - 462.0 - 32.0
+        p.setPen(Qt.NoPen)
+        p.setBrush(qcolor("#ffffff", int(24 * a)))
+        p.drawRoundedRect(QRectF(pb_x, fy - 2, pb_w, 4), 2, 2)
+        seg_w = 130.0
+        sx = pb_x + ((t * 180.0) % (pb_w + seg_w)) - seg_w
+        gx = QLinearGradient(sx, 0, sx + seg_w, 0)
+        gx.setColorAt(0.0, qcolor(LIME, 0))
+        gx.setColorAt(0.5, qcolor(LIME_SOFT, int(215 * a)))
+        gx.setColorAt(1.0, qcolor(LIME, 0))
+        p.setBrush(gx)
+        x0 = max(pb_x, sx)
+        p.drawRoundedRect(QRectF(x0, fy - 2, max(4.0, min(seg_w, pb_x + pb_w - x0)), 4), 2, 2)
+        p.setOpacity(1.0)
+
     def _paint_island_info(self, p, rect, t, a):
+        if self.info_kind == "messages":
+            self._paint_messages_info(p, rect, t, a)
+            return
         self._island_shell(p, rect, t, a, "info")
         x, y, w, h = rect.x(), rect.y(), rect.width(), rect.height()
         p.setOpacity(a)

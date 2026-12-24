@@ -916,6 +916,234 @@ def needs_confirmation(command):
     return bool(n and CONFIRM_RE.search(n))
 
 
+_APP_VOL_RE = re.compile(r"\b(spotify|discord|whatsapp|opera gx|opera|navegador web|navegador|chrome|edge)\b")
+_APP_VOL_EXCLUDE_RE = re.compile(
+    r"\b(toca|tocar|play|pausa|pausar|proxima|proximo|anterior|volta|voltar|abre|abrir|fecha|fechar|"
+    r"curte|curtir|playlist|pesquisa|pesquisar|procura|procurar|busca|buscar)\b")
+
+
+def _ov_volume_hud(info):
+    """Manda o overlay mostrar a animacao de volume do app (HUD de vidro)."""
+    try:
+        ov_send({"t": "vol", "app": info.get("label") or "App",
+                 "level": float(info.get("volume", 0.0)), "muted": bool(info.get("mute"))})
+    except Exception as e:
+        debug("overlay vol falhou: %s" % e)
+
+
+def _app_volume_phrase(info, label=None, unmute=False):
+    label = label or info.get("label") or "App"
+    lvl = int(info.get("level", 0))
+    if info.get("mute"):
+        return "%s no mudo, chefe." % label
+    if unmute:
+        return "Som do %s de volta, em %d%%, chefe." % (label, lvl)
+    return "%s em %d%%, chefe." % (label, lvl)
+
+
+def _local_app_volume(n):
+    """Volume SO de um app (ex.: Spotify), sem mexer no volume geral do PC. None = nao e pedido de volume de app."""
+    m = _APP_VOL_RE.search(n)
+    if not m or _APP_VOL_EXCLUDE_RE.search(n):
+        return None
+    app = m.group(1)
+    if app == "opera gx":
+        app = "opera"
+    words = n.split()
+    mute_re = r"\b(mudo|muta|mutar|mute|silencia|silenciar|silencie|sem som|tira o som|tirar o som|desmuta|desmutar|desilencia|desilenciar|tira o mudo|tirar o mudo|volta o som|voltar o som|liga o som|reativa)\b"
+    unmute_re = r"\b(desmuta|desmutar|desilencia|desilenciar|tira o mudo|tirar o mudo|sem mudo|volta o som|voltar o som|liga o som|reativa)\b"
+    has_mute_word = bool(re.search(mute_re, n))
+    has_vol = bool(re.search(r"\b(volume|som)\b", n))
+    up = bool(re.search(r"\b(aumenta|aumentar|sobe|subir|eleva|elevar)\b", n))
+    down = bool(re.search(r"\b(abaixa|abaixar|baixa|baixar|diminui|diminuir|reduz|reduzir)\b", n))
+    pct = None
+    mp = re.search(r"\b(\d{1,3})\s*(?:%|por\s*cento|porcento)\b", n)
+    if not mp:
+        mp = re.search(r"\b(?:em|para|pra|a|no)\s+(\d{1,3})\b", n)
+    if mp:
+        try:
+            pct = max(0, min(100, int(mp.group(1))))
+        except Exception:
+            pct = None
+    if "metade" in words and pct is None:
+        pct = 50
+    if re.search(r"\b(zera|zerar|zerado|no zero|em zero)\b", n) and not has_mute_word:
+        pct = 0
+    if re.search(r"\b(maximo|maxima|max|tudo)\b", n) and (has_vol or up or re.search(r"\b(deixa|deixar|coloca|colocar|poe|por|bota|botar)\b", n)) and not has_mute_word:
+        pct = 100
+    if not (has_mute_word or has_vol or up or down or pct is not None):
+        return None
+    # comando curto ("aumenta o spotify") ou que fala de volume/som/mudo/percentual
+    if not (has_mute_word or has_vol or pct is not None or len(words) <= 7):
+        return None
+    try:
+        import pc_control as pc
+    except Exception as e:
+        debug("pc_control indisponivel para volume do app: %s" % e)
+        return None
+    # pergunta simples: "qual o volume do spotify?"
+    if not (has_mute_word or up or down or pct is not None) and has_vol and re.search(r"\b(qual|quanto|como|ta|esta)\b", n):
+        info = pc.app_volume_get(app)
+        if not info:
+            return "Nao achei o %s com som ativo agora, chefe." % app.title()
+        _ov_volume_hud(info)
+        return _app_volume_phrase(info) if not info.get("mute") else "Spotify no mudo, chefe."
+    info = None
+    unmute = False
+    if has_mute_word:
+        unmute = bool(re.search(unmute_re, n))
+        info = pc.app_volume_set(app, mute=(not unmute))
+    elif pct is not None:
+        info = pc.app_volume_set(app, level=pct)
+    elif up or down:
+        intensity = 10
+        if re.search(r"\b(muito|bastante|bem|logo|bastante)\b", n):
+            intensity = 20
+        if re.search(r"\b(pouco|pouquinho|pouca|um pouco|levemente|de leve)\b", n):
+            intensity = 5
+        info = pc.app_volume_set(app, delta=(intensity if up else -intensity))
+    if info is None:
+        return "Nao achei o %s tocando agora, chefe. O volume so do app funciona quando ele esta com som ativo." % app.title()
+    _ov_volume_hud(info)
+    return _app_volume_phrase(info, unmute=unmute)
+
+
+def _local_system_volume(n):
+    """Volume GERAL do Windows: porcentagem exata ('coloca o volume em 40%'), sobe/abaixa e mudo."""
+    if not re.search(r"\b(volume|som)\b", n) and not re.search(r"\b(mudo|muta|mutar|mute|silencia|silenciar|silencie|desmuta|desmutar|desilencia|desilenciar)\b", n):
+        return None
+    try:
+        import pc_control as pc
+    except Exception as e:
+        debug("pc_control indisponivel para volume do Windows: %s" % e)
+        return None
+    mute_re = r"\b(mudo|muta|mutar|mute|silencia|silenciar|silencie|sem som|tira o som|tirar o som|desmuta|desmutar|desilencia|desilenciar|tira o mudo|tirar o mudo|volta o som|voltar o som|liga o som|reativa)\b"
+    unmute_re = r"\b(desmuta|desmutar|desilencia|desilenciar|tira o mudo|tirar o mudo|sem mudo|volta o som|voltar o som|liga o som|reativa)\b"
+    mute_m = re.search(mute_re, n)
+    up = bool(re.search(r"\b(aumenta|aumentar|sobe|subir|eleva|elevar)\b", n))
+    down = bool(re.search(r"\b(diminui|diminuir|abaixa|abaixar|baixa|baixar|reduz|reduzir)\b", n))
+    set_verb = bool(re.search(r"\b(coloca|colocar|deixa|deixar|deixe|poe|bota|botar|ajusta|ajustar|define|definir|muda|mudar|seta|setar)\b", n))
+    words = n.split()
+    # ---- mudo / desmudo ----
+    if mute_m:
+        unmute = bool(re.search(unmute_re, n))
+        info = pc.system_volume_set(mute=(not unmute))
+        if not info:
+            return "Nao consegui acessar o volume geral do Windows, chefe."
+        _ov_volume_hud(info)
+        if info.get("mute"):
+            return "Windows no mudo, chefe."
+        return "Som do Windows de volta, em %d%%, chefe." % int(info.get("level", 0))
+    # ---- porcentagem / nivel exato ----
+    m_para = re.search(r"\b(?:para|pra)\s+(\d{1,3})\b", n)
+    m_em = re.search(r"\b(?:em|de)\s+(\d{1,3})\b", n)
+    m_no = re.search(r"\b(?:no|na|ao|a)\s+(\d{1,3})\b", n)
+    m_pct = re.search(r"\b(\d{1,3})\s*(?:%|por\s*cento|porcento)\b", n)
+    target = None
+    delta = None
+    if m_para:
+        target = int(m_para.group(1))
+    elif m_em:
+        if (up or down) and not set_verb:
+            delta = -int(m_em.group(1)) if down else int(m_em.group(1))  # "aumenta em 10%" = +10 pontos
+        else:
+            target = int(m_em.group(1))
+    elif m_no:
+        target = int(m_no.group(1))
+    elif m_pct:
+        if (up or down) and not set_verb:
+            delta = -int(m_pct.group(1)) if down else int(m_pct.group(1))
+        else:
+            target = int(m_pct.group(1))
+    elif "metade" in words:
+        target = 50
+    elif re.search(r"\b(maximo|maxima|max|tudo|100)\b", n):
+        target = 100
+    elif re.search(r"\b(minimo|minima|zerado|zera|zero|mudo total|sem som)\b", n):
+        target = 0
+    if target is None and delta is None:
+        if not (up or down):
+            return None
+        intensity = 10
+        if re.search(r"\b(muito|bastante|bem|logo)\b", n):
+            intensity = 20
+        if re.search(r"\b(pouco|pouquinho|pouca|um pouco|levemente|de leve)\b", n):
+            intensity = 5
+        delta = intensity if up else -intensity
+    info = None
+    if target is not None:
+        info = pc.system_volume_set(level=max(0, min(100, int(target))))
+    elif delta is not None:
+        info = pc.system_volume_set(delta=int(delta))
+    if not info:
+        return "Nao consegui acessar o volume geral do Windows, chefe."
+    _ov_volume_hud(info)
+    if info.get("mute"):
+        return "Windows no mudo, chefe."
+    return "Volume do Windows em %d%%, chefe." % int(info.get("level", 0))
+
+
+_MESSAGES_APPS = (("whatsapp", r"\b(whatsapp|zap|whats)\b"),
+                  ("instagram", r"\b(instagram|insta|direct|directs|dms?)\b"),
+                  ("discord", r"\b(discord)\b"))
+_MESSAGES_SEND_RE = re.compile(
+    r"\b(manda|mandar|envia|enviar|responde|responder|digita|digitar|escreve|escrever|abre|abrir|"
+    r"fecha|fechar|silencia|silenciar|muta|mutar|apaga|apagar)\b")
+_MESSAGES_CHECK_RE = re.compile(
+    r"\b(olha|olhar|olhei|ve|ver|checa|checar|checou|confere|conferir|tem|chegou|chegaram|nova|novas|"
+    r"nao lidas?|quais|alguma|alguem|mostra|mostrar|o que|le|ler|verifica|verificar)\b")
+
+
+def _messages_query(n):
+    """Retorna a lista de apps para checar ([] = todos) ou None se nao for pedido de leitura de mensagens."""
+    if _MESSAGES_SEND_RE.search(n):
+        return None
+    apps = []
+    for name, pat in _MESSAGES_APPS:
+        if re.search(pat, n) and name not in apps:
+            apps.append(name)
+    has_word = bool(re.search(r"\b(mensage\w*|notificac\w*|direct|directs|dms?|inbox|zap)\b", n))
+    if not apps and not has_word:
+        return None
+    if not apps and re.search(r"\b(zap)\b", n):
+        apps.append("whatsapp")
+    if not _MESSAGES_CHECK_RE.search(n):
+        return None
+    return apps
+
+
+def _local_messages_command(n):
+    apps = _messages_query(n)
+    if apps is None:
+        return None
+    try:
+        import message_center
+        res = message_center.check_unread(apps or None)
+    except Exception as e:
+        log("check_messages falhou: %s" % e)
+        return "Nao consegui olhar as mensagens agora, chefe."
+    summary = re.sub(r"\s+", " ", str(res.get("summary") or "")).strip()
+    if not summary:
+        summary = "Nao consegui olhar as mensagens agora, chefe."
+    try:
+        _set_local_info({"title": "Mensagens", "kind": "messages", "text": summary, "media": [],
+                         "services": res.get("services") or {}})
+    except Exception as e:
+        debug("info de mensagens falhou: %s" % e)
+    return summary
+
+
+def _local_volume_command(n):
+    try:
+        r = _local_app_volume(n)
+        if r is not None:
+            return r
+        return _local_system_volume(n)
+    except Exception as e:
+        debug("volume local falhou: %s" % e)
+        return None
+
+
 def _local_pc_command(n, orig):
     """Comandos locais de controle do PC (sem OpenCode/tokens). Retorna resposta ou None."""
     if not CFG.get("pc_control_enabled", True):
@@ -926,6 +1154,14 @@ def _local_pc_command(n, orig):
         debug("pc_control indisponivel: %s" % e)
         return None
     words = n.split()
+
+    # --- volume SO de um app (Spotify etc.), antes do volume geral ---
+    _vol_resp = _local_volume_command(n)
+    if _vol_resp is not None:
+        return _vol_resp
+    _msg_resp = _local_messages_command(n)
+    if _msg_resp is not None:
+        return _msg_resp
 
     # --- volume / midia ---
     if re.search(r"\b(aumenta|aumentar|sobe|subir|eleva|elevar)\b.*\b(volume|som)\b", n) or n in ("aumenta o volume", "sobe o volume", "aumenta o som"):
@@ -1051,6 +1287,17 @@ def _local_pc_command(n, orig):
 
 _pending_speech = []
 _pending_lock = threading.Lock()
+_LOCAL_SPEECH_INFO = {"info": None}
+
+
+def _set_local_info(info):
+    _LOCAL_SPEECH_INFO["info"] = info
+
+
+def _take_local_info():
+    info = _LOCAL_SPEECH_INFO.get("info")
+    _LOCAL_SPEECH_INFO["info"] = None
+    return info
 
 
 def _http_json(url, timeout=6):
@@ -1548,7 +1795,7 @@ def _build_morning_briefing_sequence():
     if wb and wb.get("text"):
         card = _weather_card(wb.get("data"))
         media = [{"kind": "image", "src": card, "title": "Clima em %s" % ((wb.get("data") or {}).get("city") or "")}] if card else []
-        seq.append({"text": wb["text"], "gap_before": 0.55,
+        seq.append({"text": wb["text"], "gap_before": 0.35, "follow_after": False,
                     "info": {"title": "Clima em %s" % ((wb.get("data") or {}).get("city") or ""),
                              "kind": "weather", "text": wb["text"], "media": media}})
     items = [it for it in (news or []) if isinstance(it, dict) and it.get("title")]
@@ -1557,19 +1804,19 @@ def _build_morning_briefing_sequence():
         title = str(it.get("title") or "").strip()
         source = str(it.get("source") or "").strip()
         summary = str(it.get("summary") or "").strip()
-        src_phrase = {"G1": "do G1", "BBC": "da BBC", "CNN": "da CNN"}.get(source, ("do %s" % source) if source else "de hoje")
-        say = "Notícia %d de %d, %s: %s" % (i, total, src_phrase, _sentence_end(title))
-        if summary:
-            say += " " + _sentence_end(summary)
+        # fala curto e natural: "Da BBC: <titulo>". O "Noticia 2 de 3" fica so no cartao do overlay.
+        src_phrase = {"G1": "Do G1", "BBC": "Da BBC", "CNN": "Da CNN"}.get(
+            source, ("Do %s" % source) if source else "Agora")
+        say = "%s: %s" % (src_phrase, _sentence_end(title))
         media = []
         if it.get("video"):
             media.append({"kind": "video", "src": it["video"], "title": title})
         elif it.get("image"):
             media.append({"kind": "image", "src": it["image"], "title": title})
-        seq.append({"text": say, "gap_before": 0.65,
+        seq.append({"text": say, "gap_before": 0.35, "follow_after": False,
                     "info": {"title": "Notícias · %s" % (source or "Jornal"), "kind": "news",
                              "source": source, "index": i, "total": total, "headline": title,
-                             "text": say, "media": media}})
+                             "summary": summary, "text": say, "media": media}})
     return seq
 
 
@@ -1683,6 +1930,20 @@ def local_control_only(text, now):
         if re.search(r"\bbom dia\b", n):
             return _morning_start(now)
         return (greeting_response(n, now), None)
+    # volume (so de um app ou do Windows em %) e leitura de mensagens: controle local puro, sem nuvem
+    if re.search(r"\b(volume|som|mudo|muta|mutar|mute|silencia|silenciar|silencie|desmuta|desmutar|"
+                 r"desilencia|desilenciar|abaixa|abaixar|baixa|baixar|diminui|diminuir|reduz|reduzir|"
+                 r"aumenta|aumentar|sobe|subir|eleva|elevar|coloca|colocar|deixa|deixar|deixe|poe|bota|botar)\b", n):
+        v = _local_volume_command(n)
+        if v is not None:
+            return (v, None)
+    try:
+        m = _local_messages_command(n)
+    except Exception as e:
+        debug("mensagens local falhou: %s" % e)
+        m = None
+    if m is not None:
+        return (m, None)
     return _cancel_voice_control(n)
 
 
@@ -3403,7 +3664,8 @@ ROUTER_SYSTEM = (
     '{"acao":"mover_monitor","nome":"...","monitor":"principal"|"segundo"|"terceiro"|"proximo"|"anterior"} mover a janela do aplicativo (nome do app; use "" para a janela ativa) para outro monitor; use quando pedirem "coloca o Spotify no segundo monitor", "deixe o Opera GX no meu monitor principal", "manda essa janela pro outro monitor"\n'
     '{"acao":"navegador","tarefa":"assistir|tela_cheia|pausar|proxima","termo":"...","tela_cheia":true} colocar video ou anime para assistir, dar play ou colocar em tela cheia no navegador\n'
     '{"acao":"mensagem","app":"whatsapp|telegram|discord","destino":"...","texto":"..."} enviar mensagem no WhatsApp Web, Telegram Web ou Discord Web\n'
-    '{"acao":"volume","direcao":"cima"|"baixo"|"mudo"}\n'
+    '{"acao":"volume","direcao":"cima"|"baixo"|"mudo"|"nivel","nivel":0..100} ajustar o volume geral do Windows; para valor exato use direcao "nivel" e nivel (ex.: "coloca o volume em 40%"); NUNCA use quando o pedido citar Spotify/um app especifico (use volume_app)\n'
+    '{"acao":"volume_app","app":"spotify|discord|whatsapp|navegador","level":0..100|"delta":-100..100|"mute":true|false|"toggle_mute":true} ajustar o volume SO de um aplicativo (ex.: "abaixa o volume do Spotify", "aumenta o Spotify", "deixa o Spotify em 30%", "muta o Spotify"); NUNCA use "volume" do sistema quando o pedido citar um app\n'
     '{"acao":"ver_tela","pergunta":"..."} olhar a tela e responder\n'
     '{"acao":"ferramenta","nome":"set_timer|add_reminder|take_note|search_notes|get_weather|system_status","args":{...}} uma ferramenta do PC: timer (args seconds), lembrete (args text e when), anotar (take_note args text), buscar anotacao (search_notes args query), clima (get_weather args city opcional), status do PC (system_status args what: cpu, ram, gpu, disk ou battery)\n'
     '{"acao":"responder","texto":"..."} conversa ou pergunta geral, resposta curta em portugues do Brasil, chamando de chefe\n'
@@ -3572,7 +3834,7 @@ _FAST_LOCAL_BLOCK_RE = re.compile(
     r"funciona|funcionar|explica|explicar|lembra|lembrar|entende|entender|pergunta|perguntei|"
     r"responde|responder|significa|porque|por que|como|quando|qual|quais|quem|onde|quanto)\b")
 _FAST_LOCAL_ACTIONS = {"tocar", "spotify", "pausar", "proxima", "anterior", "abrir_app", "fechar_app",
-                       "pesquisar", "tela_cheia_video", "navegador", "volume", "sequencia", "mensagem",
+                       "pesquisar", "tela_cheia_video", "navegador", "volume", "volume_app", "sequencia", "mensagem",
                        "mover_monitor"}
 
 
@@ -3604,6 +3866,9 @@ def _fast_action_ok(a, n):
             r"\b(coloca|colocar|move|mover|manda|mandar|passa|passar|leva|levar|joga|jogar|deixa|deixar|deixe|poe|bota)\b", n))
     if a == "volume":
         return bool(re.search(r"\b(volume|mudo|muta|mutar|silencia|silenciar)\b", n))
+    if a == "volume_app":
+        return bool(_APP_VOL_RE.search(n)) and bool(re.search(
+            r"\b(volume|som|mudo|muta|mutar|silencia|silenciar|abaixa|abaixar|diminui|diminuir|aumenta|aumentar|sobe|subir|reduz|reduzir|deixa|coloca|poe|bota|em|no)\b", n))
     if a == "tela_cheia_video":
         return ("tela cheia" in n or "fullscreen" in n) and "jogo" not in n
     if a == "mensagem":
@@ -3724,14 +3989,36 @@ def run_local_action(act, command):
         res = bc.enviar_mensagem(app, destino, texto)
         return res.get("detail")
     if a == "volume":
-        d = str(act.get("direcao") or "")
-        if d == "cima":
-            pc.volume_up(6)
-        elif d == "baixo":
-            pc.volume_down(6)
+        d = str(act.get("direcao") or "").lower()
+        lvl = act.get("nivel", act.get("level"))
+        info = None
+        if lvl is not None:
+            try:
+                info = pc.system_volume_set(level=max(0, min(100, int(lvl))))
+            except Exception:
+                info = None
+        elif act.get("delta") is not None:
+            info = pc.system_volume_set(delta=int(act.get("delta")))
+        elif d in ("cima", "acima", "aumenta", "aumentar", "sobe", "subir"):
+            info = pc.system_volume_set(delta=10)
+        elif d in ("baixo", "abaixo", "abaixa", "abaixar", "diminui", "diminuir", "desce"):
+            info = pc.system_volume_set(delta=-10)
         else:
-            pc.mute_toggle()
-        return "Feito, chefe."
+            info = pc.system_volume_set(toggle_mute=True)
+        if info:
+            _ov_volume_hud(info)
+            if info.get("mute"):
+                return "Windows no mudo, chefe."
+            return "Volume do Windows em %d%%, chefe." % int(info.get("level", 0))
+        return "Nao consegui acessar o volume geral do Windows, chefe."
+    if a == "volume_app":
+        app = str(act.get("app") or "spotify").strip().lower()
+        info = pc.app_volume_set(app, level=act.get("level"), delta=act.get("delta"),
+                                 mute=act.get("mute"), toggle_mute=bool(act.get("toggle_mute")))
+        if not info:
+            return "Nao achei o %s tocando agora, chefe." % app.title()
+        _ov_volume_hud(info)
+        return _app_volume_phrase(info)
     if a == "mover_monitor":
         nome = str(act.get("nome") or "").strip()
         mon = str(act.get("monitor") or act.get("tela") or "").strip()
@@ -3962,7 +4249,7 @@ def _speak_impl(text, cfg=CFG, info=None):
             if info is not None:
                 payload = {"t": "info", "title": info.get("title", ""), "text": clean,
                            "media": info.get("media", [])}
-                for k in ("kind", "source", "headline", "index", "total", "badge"):
+                for k in ("kind", "source", "headline", "index", "total", "badge", "services"):
                     if k in info:
                         payload[k] = info[k]
                 ov_send(payload)
@@ -5351,6 +5638,7 @@ class Engine:
         if not command:
             log("DESCARTADO: comando vazio (texto=%r)" % (text,))
             return None
+        _take_local_info()  # nao deixa sobra de um pedido anterior
         if source == "microfone":
             _sig = normalize(command)
             _tnow = time.time()
@@ -5477,6 +5765,7 @@ class Engine:
             local = local_command(command, now)
         if local is not None:
             resp, action = local
+            linfo = _take_local_info()
             if action == "exit":
                 speak(resp)
                 if source != "cmd":
@@ -5484,7 +5773,7 @@ class Engine:
                 return "exit"
             if action == "reset":
                 reset_session()
-            speak(resp)
+            speak(resp, info=linfo)
             if action == "morning":
                 # o briefing (clima + noticias + fotos/videos) chega em segundo plano; nao bloquear com follow-up
                 self.follow_until = 0.0
@@ -5688,13 +5977,21 @@ class Engine:
             self.flush_audio()
             speak(item.get("text") or "", info=item.get("info"))
             self.flush_audio()
-            # proximo item da sequencia (noticias do bom dia) so depois de uma respirada
+            # proximo item da sequencia (noticias do bom dia) so depois de uma respirada curta.
+            # Enquanto ainda ha itens na fila, NAO entra em conversa continua: nada de bip de
+            # escuta nem de espera de 9s entre uma noticia e outra.
             with _pending_lock:
-                if _pending_speech:
+                more = bool(_pending_speech)
+                if more:
                     nxt = _pending_speech[0]
-                    gap = float(nxt.get("gap_before", 0.55) or 0.0)
+                    gap = float(nxt.get("gap_before", 0.35) or 0.0)
                     nxt["ready_at"] = time.time() + max(0.0, gap)
-            self.follow_until = time.time() + float(CFG.get("followup_seconds", 9))
+            if more:
+                self.follow_until = 0.0
+            elif item.get("follow_after", True):
+                self.follow_until = time.time() + float(CFG.get("followup_seconds", 9))
+            else:
+                self.follow_until = 0.0
             return True
         job = self.job
         if job is None:
