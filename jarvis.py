@@ -4333,7 +4333,8 @@ def click_on_screen(alvo):
 
 _FAST_LOCAL_VERBS_RE = re.compile(
     r"\b(toca|tocar|coloca|colocar|poe|bota|botar|play|pausa|pausar|continua|continuar|retoma|retomar|"
-    r"proxima|proximo|anterior|volta|voltar|abre|abrir|fecha|fechar|inicia|iniciar|entra|entrar|"
+    r"proxima|proximo|anterior|volta|voltar|abre|abra|abrir|fecha|feche|fechar|inicia|inicie|iniciar|entra|entrar|"
+    r"liga|ligue|ligar|desliga|desligue|desligar|roda|rode|rodar|executa|execute|executar|"
     r"assiste|assistir|aumenta|aumentar|sobe|subir|abaixa|abaixar|diminui|diminuir|baixa|baixar|"
     r"silencia|silenciar|mudo|muta|mutar|maximiza|maximizar|minimiza|minimizar|"
     r"deixa|deixe|deixar|move|mover|passa|passar|leva|levar|joga|jogar|manda|mandar|"
@@ -4350,6 +4351,42 @@ _FAST_LOCAL_BLOCK_RE = re.compile(
 _FAST_LOCAL_ACTIONS = {"tocar", "spotify", "pausar", "proxima", "anterior", "abrir_app", "fechar_app",
                        "pesquisar", "tela_cheia_video", "navegador", "volume", "volume_app", "sequencia", "mensagem",
                        "mover_monitor"}
+
+
+_FAST_OPEN_RE = re.compile(
+    r"^(?:(?:jarvis|ei|oi|por favor|pode|da pra)[, ]+)*"
+    r"(?:(?:eu\s+)?(?:quero|queria|gostaria|preciso|pode)(?:\s+que\s+(?:voce|vc))?\s+)?"
+    r"(abra|abre|abrir|inicia|inicie|iniciar|liga|ligue|ligar|roda|rode|rodar|executa|execute|executar)"
+    r"\s+(?:(?:pra|para)\s+mim\s+|ja\s+)?(?:(?:o\s+aplicativo|o\s+app|o\s+programa|o|a|os|as|um|uma)\s+)?(.+)$")
+_FAST_CLOSE_RE = re.compile(
+    r"^(?:(?:jarvis|ei|oi|por favor|pode|da pra)[, ]+)*"
+    r"(?:(?:eu\s+)?(?:quero|queria|gostaria|preciso|pode)(?:\s+que\s+(?:voce|vc))?\s+)?"
+    r"(fecha|feche|fechar|encerra|encerre|encerrar|desliga|desligue|desligar|mata|mate|matar)"
+    r"\s+(?:(?:pra|para)\s+mim\s+|ja\s+)?(?:(?:o\s+aplicativo|o\s+app|o\s+programa|o|a|os|as|um|uma)\s+)?(.+)$")
+_FAST_RULE_BLOCK = re.compile(
+    r"\b(pesquis\w*|procur\w*|busc\w*|arquivos?|pastas?|codigos?|programas?|contas?|mensagens?|musicas?|"
+    r"playlists?|videos?|filmes?|jogos?|tudo|nada)\b")
+
+
+def _fast_rule_action(n):
+    """'abre/abra/fecha <app>' vira acao local na hora, sem esperar o modelo local (evita timeout do Ollama)."""
+    if not n:
+        return None
+    n = re.sub(r"[^a-z0-9 ]+$", "", str(n)).strip()
+    if not n or _FAST_RULE_BLOCK.search(n):
+        return None
+    m = _FAST_OPEN_RE.match(n)
+    if m:
+        alvo = re.sub(r"^(?:o|a)\s+", "", m.group(2)).strip()
+        if 2 <= len(alvo) <= 40:
+            return {"acao": "abrir_app", "nome": alvo}
+        return None
+    m = _FAST_CLOSE_RE.match(n)
+    if m:
+        alvo = re.sub(r"^(?:o|a)\s+", "", m.group(2)).strip()
+        if 2 <= len(alvo) <= 40:
+            return {"acao": "fechar_app", "nome": alvo}
+    return None
 
 
 def _fast_local_candidate(n):
@@ -4370,7 +4407,8 @@ def _fast_action_ok(a, n):
     if a in ("pausar", "proxima", "anterior"):
         return bool(re.search(r"\b(pausa|pausar|para|parar|proxima|proximo|anterior|volta|voltar|pula|pular)\b", n))
     if a in ("abrir_app", "fechar_app"):
-        return bool(re.search(r"\b(abre|abrir|fecha|fechar|inicia|iniciar|entra|entrar)\b", n))
+        return bool(re.search(r"\b(abre|abra|abrir|fecha|feche|fechar|inicia|inicie|iniciar|entra|entrar|"
+                              r"liga|ligue|ligar|desliga|desligue|desligar|roda|rode|rodar|executa|execute|executar)\b", n))
     if a == "navegador":
         return bool(re.search(r"\b(assistir|assiste|video|videos|episodio|anime|filme|serie|youtube|navegador)\b", n))
     if a == "pesquisar":
@@ -6334,11 +6372,14 @@ class Engine:
         if (oc_primary_now() and CFG.get("local_actions_when_primary", True) and not confirmed
                 and self.job is None and CFG.get("local_llm_enabled", True)
                 and _fast_local_candidate(n_cmd)):
-            fast_act = None
-            try:
-                fast_act = llm_route(command)
-            except Exception as e:
-                log("Roteador local (atalho) falhou: %s" % e)
+            fast_act = _fast_rule_action(n_cmd)
+            if fast_act is not None:
+                log("Atalho local por regra: %s %s" % (fast_act.get("acao"), fast_act.get("nome") or ""))
+            else:
+                try:
+                    fast_act = llm_route(command)
+                except Exception as e:
+                    log("Roteador local (atalho) falhou: %s" % e)
             if fast_act and _is_fast_local_action(fast_act, n_cmd):
                 log("Acao local rapida: %s" % fast_act.get("acao"))
                 try:
