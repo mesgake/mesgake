@@ -4449,7 +4449,7 @@ _FAST_LOCAL_BLOCK_RE = re.compile(
 _FAST_LOCAL_ACTIONS = {"tocar", "spotify", "pausar", "proxima", "anterior", "abrir_app", "fechar_app",
                        "pesquisar", "tela_cheia_video", "navegador", "volume", "volume_app", "sequencia", "mensagem",
                        "mover_monitor", "tecla", "desligar_pc", "reiniciar_pc", "cancelar_desligamento", "janela",
-                       "steam_instalar"}
+                       "steam_instalar", "steam_cancelar_download"}
 
 
 _FAST_OPEN_RE = re.compile(
@@ -4796,14 +4796,50 @@ _FAST_STEAM_RE2 = re.compile(
     r"(?:baixa|baixar|instala|instalar|coloca|colocar|poe|por|bota|botar|manda|mandar|deixa|deixar)\s+"
     r"(?:(?:pra|para)\s+mim\s+)?(?:(?:o|a|um|uma|esse|essa)\s+)?(?:jogo\s+)?(.+?)\s+"
     r"(?:na|no|pela|da)\s+steam\s*$")
+_FAST_STEAM_RE3 = re.compile(
+    r"^(?:(?:jarvis|ei|oi|por favor|pode|da pra)[, ]+)*"
+    r"(?:(?:eu\s+)?(?:quero|queria|pode|preciso)\s+)?"
+    r"(?:baixa|baixar|instala|instalar|coloca|colocar|poe|por|bota|botar|manda|mandar|deixa|deixar)\s+"
+    r"(?:(?:pra|para)\s+mim\s+)?(?:(?:o|a|um|uma|esse|essa)\s+)?(?:jogo\s+)?(.+?)\s+"
+    r"(?:pra|para)\s+(?:baixar|instalar|download)\b.*$")
+_FAST_STEAM_RE4 = re.compile(
+    r"^(?:(?:jarvis|ei|oi|por favor|pode|da pra)[, ]+)*"
+    r"(?:(?:eu\s+)?(?:quero|queria|pode|preciso)\s+)?"
+    r"(?:baixa|baixar|instala|instalar)\s+"
+    r"(?:(?:pra|para)\s+mim\s+)?(?:(?:o|a|um|uma|esse|essa)\s+)?(?:jogo\s+)?(.+?)"
+    r"(?:\s+(?:pra mim|para mim|no pc|na steam|no computador|aqui|agora|por favor))?\s*$")
+_FAST_STEAM_CANCEL_RE = re.compile(
+    r"^(?:(?:jarvis|ei|oi|por favor|pode|da pra)[, ]+)*"
+    r"(?:cancela|cancelar|cancele|para|parar|pare|aborta|abortar|aborte|interrompe|interromper|suspende|suspender)\s+"
+    r"(?:(?:o|a|esse|este|isso|meu|minha)\s+)?(?:download|downloads|baixamento|instalacao|instalar|(?:de\s+)?baixar)\b.*$")
+_FAST_STEAM_JUNK = re.compile(
+    r"\b(volume|som|musica|tela|brilho|monitor|arquivo|foto|video|pdf|imagem|pagina|app|aplicativo|programa|jogo\s+da\s+vida)\b")
+
+
+def _fast_steam_cancel_rule(n):
+    if not n:
+        return None
+    n = re.sub(r"[^a-z0-9 ]+$", "", str(n)).strip()
+    if not n:
+        return None
+    if _FAST_STEAM_CANCEL_RE.match(n):
+        return {"acao": "steam_cancelar_download"}
+    return None
 
 
 def _fast_steam_rule(n):
     """'baixa o jogo X na steam', 'coloca X pra baixar na steam', 'instala X na steam' -> acao local steam_instalar."""
-    if not n or "steam" not in n:
+    if not n:
         return None
     n = re.sub(r"[^a-z0-9 ]+$", "", str(n)).strip()
+    if not n:
+        return None
     m = _FAST_STEAM_RE1.match(n) or _FAST_STEAM_RE2.match(n)
+    if m is None:
+        if re.search(r"\b(?:pra|para)\s+(?:baixar|instalar|download)\b", n):
+            m = _FAST_STEAM_RE3.match(n)
+        elif "steam" not in n:
+            m = _FAST_STEAM_RE4.match(n)
     if not m:
         return None
     jogo = m.group(1).strip()
@@ -4811,6 +4847,10 @@ def _fast_steam_rule(n):
     jogo = re.sub(r"\b(?:pra mim|para mim|agora|por favor|ai|ae|entao|rapidinho|rapido|logo|jogo)\b", " ", jogo)
     jogo = " ".join(jogo.split()).strip()
     if not jogo or len(jogo) < 2 or len(jogo) > 60:
+        return None
+    if _FAST_STEAM_JUNK.search(jogo):
+        return None
+    if m is not None and m.re is _FAST_STEAM_RE4 and len(jogo.split()) > 6:
         return None
     return {"acao": "steam_instalar", "jogo": jogo}
 
@@ -4863,7 +4903,9 @@ def _fast_action_ok(a, n):
     if a == "janela":
         return bool(re.search(r"\b(minimiza|minimize|minimizar|maximiza|maximize|maximizar)\b", n))
     if a == "steam_instalar":
-        return "steam" in n and bool(re.search(r"\b(baixa\w*|instala\w*|coloca\w*|colocar|poe|por|bota\w*|manda\w*|deixa\w*)\b", n))
+        return bool(re.search(r"\b(baixa\w*|instala\w*|coloca\w*|colocar|poe|por|bota\w*|manda\w*|deixa\w*)\b", n))
+    if a == "steam_cancelar_download":
+        return bool(re.search(r"\b(cancela\w*|cancelar|cancele|para|parar|pare|aborta\w*|interrompe\w*|suspende\w*)\b", n))
     return False
 
 
@@ -5040,6 +5082,18 @@ def run_local_action(act, command):
         log("steam_instalar sem sucesso (%s): %s" % (jogo, detail[:160]))
         if detail and not normalize(detail).startswith(("nao achei", "nao consegui", "desculpe", "falha")):
             return detail
+        return None
+    if a == "steam_cancelar_download":
+        try:
+            import jarvis_tools
+            res = jarvis_tools.call_tool("steam_cancel_download", {})
+        except Exception as e:
+            log("steam cancelar falhou: %s" % e)
+            return None
+        detail = str((res or {}).get("detail") or "").strip()
+        if (res or {}).get("ok"):
+            return detail or "Download cancelado, chefe."
+        log("steam cancelar sem sucesso: %s" % detail[:160])
         return None
     if a == "janela":
         modo = str(act.get("modo") or "").lower()
@@ -6889,7 +6943,7 @@ class Engine:
                 speak(_af_ctrl[0])
                 self.follow_until = _af_follow
                 return None
-            _af_act = (_fast_steam_rule(n_cmd) or _fast_power_rule(n_cmd) or _fast_monitor_rule(n_cmd)
+            _af_act = (_fast_steam_rule(n_cmd) or _fast_steam_cancel_rule(n_cmd) or _fast_power_rule(n_cmd) or _fast_monitor_rule(n_cmd)
                        or _fast_screen_rule(n_cmd) or _fast_window_rule(n_cmd) or _fast_rule_action(n_cmd)
                        or _fast_media_rule(n_cmd) or _fast_key_rule(n_cmd))
             if _af_act is not None and _is_fast_local_action(_af_act, n_cmd):
@@ -6983,7 +7037,7 @@ class Engine:
         # Atalho local rapido mesmo com o OpenCode como principal: musica, abrir/fechar app ou site,
         # volume e midia sao resolvidos pelo roteador local (~1 s) em vez de esperar a nuvem
         # (que pode levar dezenas de segundos). Tarefas complexas continuam indo para o OpenCode.
-        _steam_pre = _fast_steam_rule(n_cmd)
+        _steam_pre = _fast_steam_rule(n_cmd) or _fast_steam_cancel_rule(n_cmd)
         if (oc_primary_now() and CFG.get("local_actions_when_primary", True) and not confirmed
                 and self.job is None and CFG.get("local_llm_enabled", True)
                 and (_fast_local_candidate(n_cmd) or _steam_pre is not None)):

@@ -369,7 +369,7 @@ def steam_install_game(game="", appid=None):
     except Exception as e:
         return fail("Achei o botao Instalar mas nao consegui clicar: %s" % e)
 
-    # confirma pelo appmanifest / pasta downloading
+    # confirma pelo appmanifest da PROPRIA appid (espera aparecer e se manter)
     deadline = time.time() + 15.0
     started = False
     man2 = ""
@@ -380,7 +380,6 @@ def steam_install_game(game="", appid=None):
             started = True
             break
     if not started:
-        # dialogo pode ter sumido sem comecar (clique errado?) - se ainda houver botao, tenta mais uma vez
         btn2, _ = _wait_install_dialog(timeout=4.0)
         if btn2 is not None:
             try:
@@ -393,8 +392,29 @@ def steam_install_game(game="", appid=None):
                         break
             except Exception:
                 pass
+    if started:
+        # a Steam as vezes cria o manifest e desfaz em seguida (jogo nao liberado/nao comprado): confere de novo
+        time.sleep(2.2)
+        man2 = _find_manifest(appid)
+        dl2 = _downloading_dir(appid)
+        if not man2 and not dl2:
+            started = False
     if not started:
-        return fail("Cliquei em Instalar para %s, mas nao confirmei o inicio do download (a Steam pode ter pedido algo ou nao estar logada)." % name,
+        others = []
+        try:
+            for lib in _libraries():
+                dld = os.path.join(lib, "steamapps", "downloading")
+                if os.path.isdir(dld):
+                    for nmd in os.listdir(dld):
+                        if nmd.isdigit() and int(nmd) != int(appid):
+                            others.append(nmd)
+        except Exception:
+            pass
+        if others:
+            return fail("A Steam aceitou o pedido de %s, mas o download do jogo em si nao comecou (ela so preparou arquivos necessarios). "
+                        "Provavelmente o jogo nao esta na sua biblioteca ou precisa ser comprado/escolhido primeiro, chefe." % name,
+                        {"appid": appid, "name": name, "state": "not_started", "other_downloads": others})
+        return fail("Cliquei em Instalar para %s, mas o download nao comecou (a Steam pode ter pedido confirmacao, login ou o jogo nao esta na sua biblioteca)." % name,
                     {"appid": appid, "name": name, "state": "not_started"})
     f = _acf_fields(man2) if man2 else {}
     nm = f.get("name") or name
@@ -402,9 +422,210 @@ def steam_install_game(game="", appid=None):
         flags = int(f.get("StateFlags") or 0)
     except Exception:
         flags = 0
-    total = f.get("BytesToDownload") or f.get("SizeOnDisk")
     if flags == 4:
-        return ok("%s baixou e instalou pela Steam, chefe (%s)." % (nm, _fmt_mb(f.get("SizeOnDisk") or total)),
+        return ok("%s baixou e instalou pela Steam, chefe (%s)." % (nm, _fmt_mb(f.get("SizeOnDisk") or f.get("BytesToDownload"))),
                   {"appid": appid, "name": nm, "state": "installed", "manifest": man2})
-    msg = "Pronto, chefe: %s (%s) entrou na fila de downloads da Steam." % (nm, _fmt_mb(total))
+    total = 0
+    for _ in range(6):
+        total = f.get("BytesToDownload") or f.get("SizeOnDisk") or 0
+        try:
+            if float(total or 0) > 0:
+                break
+        except Exception:
+            pass
+        time.sleep(0.6)
+        f = _acf_fields(_find_manifest(appid) or man2)
+        total = f.get("BytesToDownload") or f.get("SizeOnDisk") or 0
+    try:
+        has_size = float(total or 0) > 0
+    except Exception:
+        has_size = False
+    if has_size:
+        msg = "Pronto, chefe: %s (%s) entrou na fila de downloads da Steam." % (nm, _fmt_mb(total))
+    else:
+        msg = "Pronto, chefe: %s entrou na fila de downloads da Steam." % nm
     return ok(msg, {"appid": appid, "name": nm, "state": "downloading", "manifest": man2, "bytes": total})
+
+
+def _downloading_appids():
+    out = []
+    for lib in _libraries():
+        dld = os.path.join(lib, "steamapps", "downloading")
+        try:
+            for nm in os.listdir(dld):
+                if nm.isdigit() and nm not in out:
+                    out.append(nm)
+        except Exception:
+            pass
+    for lib in _libraries():
+        sa = os.path.join(lib, "steamapps")
+        try:
+            for fn in os.listdir(sa):
+                if fn.startswith("appmanifest_") and fn.endswith(".acf"):
+                    aid = fn[len("appmanifest_"):-len(".acf")]
+                    f = _acf_fields(os.path.join(sa, fn))
+                    try:
+                        flags = int(f.get("StateFlags") or 0)
+                    except Exception:
+                        flags = 0
+                    if flags not in (0, 4) and aid not in out:
+                        out.append(aid)
+        except Exception:
+            pass
+    return out
+
+
+def _steam_exit_wait():
+    try:
+        os.startfile("steam://exit")
+    except Exception:
+        pass
+    try:
+        import psutil
+        for _ in range(14):
+            time.sleep(0.8)
+            if not any((p.info.get("name") or "").lower() == "steam.exe" for p in psutil.process_iter(["name"])):
+                return True
+    except Exception:
+        pass
+    try:
+        subprocess.run(["taskkill", "/F", "/IM", "steam.exe"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       creationflags=CREATE_NO_WINDOW, timeout=10)
+    except Exception:
+        pass
+    time.sleep(2.0)
+    return True
+
+
+def _steam_launch_silent():
+    sd = _steam_dir()
+    exe = os.path.join(sd, "steam.exe") if sd else ""
+    if not exe or not os.path.exists(exe):
+        for c in STEAM_EXE_CANDIDATES:
+            if os.path.exists(c):
+                exe = c
+                break
+    if exe and os.path.exists(exe):
+        try:
+            subprocess.Popen([exe, "-silent"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW)
+        except Exception:
+            try:
+                os.startfile(exe)
+            except Exception:
+                pass
+
+
+@register("steam_cancel_download", {
+    "type": "object",
+    "properties": {
+        "game": {"type": "string", "description": "Opcional: nome do jogo. Vazio = cancela todos os downloads em andamento."},
+        "appid": {"type": "integer", "description": "Opcional: AppID da Steam."},
+    },
+}, "Cancela um download/instalacao em andamento na Steam (ou todos, se nao informar o jogo). Use para 'cancela o download', 'para de baixar o jogo X na Steam'.")
+def steam_cancel_download(game="", appid=None):
+    import shutil
+    try:
+        if appid is not None:
+            targets = [str(int(appid))]
+        elif str(game or "").strip():
+            cands = search_steam_game(game)
+            if not cands:
+                return fail("Nao encontrei %r na Steam." % game)
+            targets = [str(int(_best_match(game, cands)["appid"]))]
+        else:
+            targets = _downloading_appids()
+        if not targets:
+            return ok("Nao ha nenhum download em andamento na Steam agora, chefe.", {"canceled": []})
+        if not _ensure_steam():
+            # Steam fechada: ainda da pra limpar o que estiver pendente
+            pass
+        plans = []
+        for aid in targets:
+            man = _find_manifest(aid)
+            f = _acf_fields(man) if man else {}
+            nm = f.get("name") or ("AppID %s" % aid)
+            instdir = f.get("installdir") or ""
+            try:
+                flags = int(f.get("StateFlags") or 0)
+            except Exception:
+                flags = 0
+            try:
+                sizes = float(f.get("SizeOnDisk") or 0)
+            except Exception:
+                sizes = 0.0
+            dl = _downloading_dir(aid)
+            if flags == 4 and not dl:
+                plans.append({"aid": aid, "name": nm, "skip": True})
+                continue
+            common_ok = False
+            try:
+                if man and instdir:
+                    sa = os.path.dirname(man)
+                    common_ok = os.path.isdir(os.path.join(sa, "common", instdir))
+            except Exception:
+                common_ok = False
+            was_installed = bool(man and sizes > 20.0 * 1024 * 1024 and common_ok)
+            # "cancela o download" (sem citar jogo) nao mexe em atualizacoes de apps ja instalados (ex.: Steamworks)
+            if appid is None and not str(game or "").strip() and was_installed:
+                plans.append({"aid": aid, "name": nm, "skip": True})
+                continue
+            plans.append({"aid": aid, "name": nm, "skip": False, "man": man, "flags": flags,
+                          "instdir": instdir, "was_installed": was_installed})
+        act = [p for p in plans if not p["skip"]]
+        if not act:
+            return ok("Nenhum desses esta baixando agora, chefe.", {"canceled": []})
+        _steam_exit_wait()
+        canceled = []
+        for p in act:
+            aid = p["aid"]
+            man = p["man"]
+            for lib in _libraries():
+                sa = os.path.join(lib, "steamapps")
+                for d in (os.path.join(sa, "downloading", aid), os.path.join(sa, "shadercache", aid),
+                          os.path.join(sa, "temp", aid)):
+                    try:
+                        if os.path.isdir(d):
+                            shutil.rmtree(d, ignore_errors=True)
+                    except Exception:
+                        pass
+            if p["was_installed"] and man and os.path.exists(man):
+                try:
+                    txt = open(man, "r", encoding="utf-8", errors="replace").read()
+                    txt2 = re.sub(r'("StateFlags"\s+")\d+(")', r'\g<1>4\g<2>', txt, count=1)
+                    open(man, "w", encoding="utf-8", newline="").write(txt2)
+                except Exception:
+                    pass
+            else:
+                try:
+                    if man and os.path.exists(man):
+                        os.remove(man)
+                except Exception:
+                    pass
+                if p["instdir"]:
+                    for lib in _libraries():
+                        cd = os.path.join(lib, "steamapps", "common", p["instdir"])
+                        try:
+                            if os.path.isdir(cd):
+                                shutil.rmtree(cd, ignore_errors=True)
+                        except Exception:
+                            pass
+                for lib in _libraries():
+                    vdf = os.path.join(lib, "steamapps", "libraryfolders.vdf")
+                    try:
+                        if os.path.exists(vdf):
+                            txt = open(vdf, "r", encoding="utf-8", errors="replace").read()
+                            new = "\n".join(ln for ln in txt.splitlines() if ('"%s"' % aid) not in ln)
+                            if new != txt:
+                                open(vdf, "w", encoding="utf-8", newline="\n").write(new + "\n")
+                    except Exception:
+                        pass
+            canceled.append(p["name"])
+        _steam_launch_silent()
+        if not canceled:
+            return ok("Nao achei nenhum download ativo pra cancelar, chefe.", {"canceled": []})
+        return ok("Cancelei o download de %s, chefe." % ", ".join(canceled),
+                  {"canceled": canceled, "appids": [p["aid"] for p in act]})
+    except Exception as e:
+        _log("cancel falhou: %s" % e)
+        return fail("Nao consegui cancelar o download: %s" % e)
