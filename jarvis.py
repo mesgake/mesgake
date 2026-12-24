@@ -66,6 +66,10 @@ DEFAULT_CONFIG = {
     "vision_idle_unload_seconds": 60,
     "local_llm_keep_alive": "15s",
     "local_actions_when_primary": True,
+    "phone_enabled": True,
+    "phone_port": 8765,
+    "phone_cloudflare": True,
+    "phone_whisper_beam": 3,
     "tts_punct_guard": True,
     "tts_punct_retries": 1,
     "pc_control_enabled": True,
@@ -2817,6 +2821,13 @@ def play_media(path, with_levels=True, captions=None, prog_base=0.0, prog_span=1
 
     prog_base/prog_span situam este arquivo dentro da fala inteira (legenda em frases)."""
     global _MUTE_UNTIL
+    try:
+        import phone_server as _ph
+        if _ph.remote_call_active() and _ph.remote_play_file(path):
+            _MUTE_UNTIL = max(_MUTE_UNTIL, time.time() + 86400)
+            return True
+    except Exception as e:
+        debug("envio de audio para o telefone falhou: %s" % e)
     if not _init_pygame():
         return False
     import pygame
@@ -6951,6 +6962,98 @@ def acquire_mutex():
         return True
 
 
+_PHONE_CMD_LOCK = threading.Lock()
+_PHONE_BRIDGE = [None]
+
+
+def _phone_transcribe(pcm16):
+    """Transcreve o PCM 16 kHz mono enviado pelo celular usando o Whisper local do Jarvis."""
+    eng = _ENGINE[0]
+    if eng is None or getattr(eng, "small", None) is None:
+        return ""
+    try:
+        import numpy as _np
+        a = _np.frombuffer(pcm16, dtype=_np.int16)
+        if len(a) < int(SR * 0.25):
+            return ""
+        text = eng.transcribe(a, eng.small, beam=int(CFG.get("phone_whisper_beam", 3)),
+                              prompt=CFG.get("whisper_prompt"))
+        return (text or "").strip()
+    except Exception as e:
+        log("Telefone: falha ao transcrever: %s" % e)
+        return ""
+
+
+def _phone_command(text):
+    """Executa o comando que chegou pelo celular no mesmo motor do Jarvis."""
+    eng = _ENGINE[0]
+    if eng is None:
+        return None
+    log("TELEFONE (navegador): %s" % text)
+    with _PHONE_CMD_LOCK:
+        try:
+            eng.handle_transcript(text, source="phone")
+        except Exception as e:
+            log("Erro no comando do telefone: %s" % traceback.format_exc().replace("\n", " | "))
+            try:
+                speak("Tive um erro ao executar isso, chefe.")
+            except Exception:
+                pass
+        finally:
+            try:
+                eng.follow_until = 0.0
+            except Exception:
+                pass
+        try:
+            j = eng.job
+            if j is not None and not j["done"].is_set():
+                return "pending"
+        except Exception:
+            pass
+    return None
+
+
+def _phone_call_start():
+    global _MUTE_UNTIL
+    _MUTE_UNTIL = time.time() + 86400
+    log("Ligacao pelo navegador iniciada (microfone do PC em espera)")
+    try:
+        eng = _ENGINE[0]
+        if eng is not None:
+            eng.follow_until = 0.0
+    except Exception:
+        pass
+    try:
+        ov_state("listening")
+    except Exception:
+        pass
+
+
+def _phone_call_end():
+    global _MUTE_UNTIL
+    _MUTE_UNTIL = time.time() + 0.25
+    log("Ligacao pelo navegador encerrada")
+
+
+def _start_phone_bridge(eng):
+    if not CFG.get("phone_enabled", True):
+        log("Telefone/navegador desligado no config (phone_enabled=false)")
+        return None
+    try:
+        import phone_server
+        srv = phone_server.start_phone_server(
+            port=int(CFG.get("phone_port", 8765)),
+            cloudflare=bool(CFG.get("phone_cloudflare", True)),
+            transcribe_cb=_phone_transcribe, command_cb=_phone_command,
+            on_call_start=_phone_call_start, on_call_end=_phone_call_end)
+        _PHONE_BRIDGE[0] = srv
+        log("Telefone/navegador: servidor ativo (link/QR em tmp\\phone_url.txt / phone_qr.png)")
+        return srv
+    except Exception as e:
+        log("Telefone/navegador indisponivel: %s" % e)
+        return None
+
+
 def main():
     args = sys.argv[1:]
     cfg = CFG
@@ -7062,6 +7165,10 @@ def main():
         except Exception:
             pass
     threading.Thread(target=_control_server, daemon=True, name="control").start()
+    try:
+        _start_phone_bridge(eng)
+    except Exception as e:
+        log("Telefone/navegador nao iniciou: %s" % e)
     eng.start_stream()
     try:
         if "--no-startup-greeting" not in args:

@@ -103,5 +103,9 @@
         "cache_habilitado": true,
         "descricao": "Voz masculina grave e suave, adulta jovem, timbre encorpado, fala calma e clara, portugues brasileiro natural, ritmo moderado, sem pressa, sem rouquidao"
     },
-    "output_device": null
+    "output_device": null,
+    "phone_enabled": true,
+    "phone_port": 8765,
+    "phone_cloudflare": true,
+    "phone_whisper_beam": 3
 }
