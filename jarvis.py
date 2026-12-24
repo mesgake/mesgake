@@ -5352,6 +5352,12 @@ def _speak_impl(text, cfg=CFG, info=None):
     if not clean or not normalize(clean):
         return
     log("JARVIS: %s" % clean)
+    # celular conectado: manda o texto da fala para aparecer no cartao (mesmo se o TTS falhar)
+    try:
+        import phone_server as _ph_say
+        _ph_say.notify_say(clean)
+    except Exception:
+        pass
     _tts_counter += 1
     ok = False
     ov_started = [False]
@@ -7941,12 +7947,58 @@ def _phone_transcribe(pcm16):
         return ""
 
 
+def _phone_watch_done(eng):
+    """Espera o turno do telefone terminar de verdade (tarefa + fila de fala + audio enviado)
+    e manda 'done' para o celular. Sem isso o botao podia ficar preso em 'pensando'/'falando'."""
+    try:
+        import phone_server as _ph
+        t0 = time.time()
+        idle_since = None
+        while time.time() - t0 < 300.0:
+            busy = False
+            try:
+                j = eng.job
+                if j is not None and not j["done"].is_set():
+                    busy = True
+                if getattr(eng, "queued_command", None):
+                    busy = True
+            except Exception:
+                pass
+            try:
+                with _pending_lock:
+                    if _pending_speech:
+                        busy = True
+            except Exception:
+                pass
+            try:
+                if _ph.audio_busy():
+                    busy = True
+            except Exception:
+                pass
+            if busy:
+                idle_since = None
+            else:
+                if idle_since is None:
+                    idle_since = time.time()
+                elif time.time() - idle_since >= 1.25:
+                    _ph.notify_turn_done()
+                    return
+            time.sleep(0.15)
+        _ph.notify_turn_done()
+    except Exception as e:
+        try:
+            log("watch done telefone falhou: %s" % e)
+        except Exception:
+            pass
+
+
 def _phone_command(text):
     """Executa o comando que chegou pelo celular no mesmo motor do Jarvis."""
     eng = _ENGINE[0]
     if eng is None:
         return None
     log("TELEFONE (navegador): %s" % text)
+    pending = False
     with _PHONE_CMD_LOCK:
         try:
             eng.handle_transcript(text, source="phone")
@@ -7963,10 +8015,29 @@ def _phone_command(text):
                 pass
         try:
             j = eng.job
-            if j is not None and not j["done"].is_set():
-                return "pending"
+            pending = bool(j is not None and not j["done"].is_set())
         except Exception:
-            pass
+            pending = False
+    try:
+        threading.Thread(target=_phone_watch_done, args=(eng,), daemon=True, name="phone-watch").start()
+    except Exception:
+        pass
+    return "pending" if pending else None
+
+
+def _phone_cancel():
+    """Botao do celular durante 'pensando/falando': cancela tarefa/fala sem travar o botao."""
+    try:
+        _cancel_current_task("botao do celular")
+    except Exception as e:
+        log("cancelar pelo celular falhou: %s" % e)
+    try:
+        eng = _ENGINE[0]
+        if eng is not None and eng.job is not None:
+            eng.job["cancel_requested"] = True
+            eng.job["done"].set()
+    except Exception:
+        pass
     return None
 
 
@@ -8002,6 +8073,7 @@ def _start_phone_bridge(eng):
             port=int(CFG.get("phone_port", 8765)),
             cloudflare=bool(CFG.get("phone_cloudflare", True)),
             transcribe_cb=_phone_transcribe, command_cb=_phone_command,
+            cancel_cb=_phone_cancel,
             on_call_start=_phone_call_start, on_call_end=_phone_call_end)
         _PHONE_BRIDGE[0] = srv
         log("Telefone/navegador: servidor ativo (link/QR em tmp\\phone_url.txt / phone_qr.png)")

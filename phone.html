@@ -2,163 +2,405 @@
 <html lang="pt-BR">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1">
-<meta name="theme-color" content="#050a14">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no">
+<meta name="theme-color" content="#020810">
+<meta name="color-scheme" content="dark">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>J.A.R.V.I.S. · Linha Direta</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='30' fill='%23050a14' stroke='%235fd3ff' stroke-width='3'/%3E%3Ccircle cx='32' cy='32' r='12' fill='%235fd3ff'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='30' fill='%23050c18' stroke='%235fd3ff' stroke-width='3'/%3E%3Ccircle cx='32' cy='32' r='17' fill='none' stroke='%235fd3ff' stroke-width='2' stroke-dasharray='5 4'/%3E%3Ccircle cx='32' cy='32' r='8' fill='%23a9edff'/%3E%3C/svg%3E">
 <style>
   :root {
-    --cy:#5fd3ff; --cy2:#9be8ff; --green:#54f2b0; --amber:#ffc857; --red:#ff5d73;
-    --bg:#050a14; --card:rgba(13,26,45,.82); --line:rgba(120,200,255,.16); --text:#eef8ff; --muted:#87a7c2;
+    --bg:#020810; --bg2:#04101f;
+    --acc:#57d9ff; --acc-rgb:87,217,255; --acc2:#2a8fff;
+    --green:#54f2b0; --amber:#ffc857; --red:#ff6b81;
+    --text:#eaf7ff; --muted:#7fa2bf; --dim:#4f6f8c;
+    --panel:rgba(6,20,36,.72); --panel2:rgba(8,26,46,.55);
+    --line:rgba(95,211,255,.22); --line2:rgba(95,211,255,.10);
+    --font:"Bahnschrift","DIN Alternate","Segoe UI",system-ui,-apple-system,Roboto,"Helvetica Neue",Arial,sans-serif;
+    --mono:"Cascadia Mono","Consolas","SF Mono","Roboto Mono",ui-monospace,monospace;
   }
   * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
   html, body { margin:0; height:100%; background:var(--bg); }
+  html { background:#020810; }
   body {
-    color:var(--text); font-family:"Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
-    min-height:100dvh; overflow:hidden; position:relative;
-    background:
-      radial-gradient(120% 60% at 50% 0%, rgba(35,110,190,.35) 0%, rgba(8,24,48,0) 62%),
-      radial-gradient(100% 55% at 50% 100%, rgba(15,55,110,.42) 0%, rgba(5,10,20,0) 65%),
-      linear-gradient(180deg, #060d1a 0%, #050a14 55%, #03070e 100%);
+    color:var(--text); font-family:var(--font);
+    min-height:100vh; min-height:100dvh; overflow:hidden; position:relative;
     -webkit-font-smoothing:antialiased; user-select:none; -webkit-user-select:none;
+    background:
+      radial-gradient(120% 55% at 50% -8%, rgba(24,96,170,.34) 0%, rgba(5,18,36,0) 62%),
+      radial-gradient(90% 50% at 50% 108%, rgba(10,60,120,.34) 0%, rgba(3,10,20,0) 66%),
+      linear-gradient(180deg, #04101f 0%, #020810 46%, #010509 100%);
+    touch-action:manipulation;
+    transition:--acc .3s;
   }
-  body::before {
-    content:""; position:fixed; inset:0; pointer-events:none; opacity:.5;
-    background-image:linear-gradient(rgba(120,200,255,.045) 1px, transparent 1px), linear-gradient(90deg, rgba(120,200,255,.045) 1px, transparent 1px);
-    background-size:40px 40px;
-    -webkit-mask-image:radial-gradient(80% 65% at 50% 40%, #000 0%, transparent 100%);
-    mask-image:radial-gradient(80% 65% at 50% 40%, #000 0%, transparent 100%);
-  }
-  #app { position:relative; z-index:2; height:100dvh; max-width:520px; margin:0 auto; display:flex; flex-direction:column;
-         padding:calc(14px + env(safe-area-inset-top)) 16px calc(14px + env(safe-area-inset-bottom)); gap:12px; }
+  body[data-state="offline"]     { --acc:#5f819e; --acc-rgb:95,129,158; --acc2:#33506b; }
+  body[data-state="connecting"]  { --acc:#ffc857; --acc-rgb:255,200,87; --acc2:#ff9d2e; }
+  body[data-state="reconnecting"]{ --acc:#ffc857; --acc-rgb:255,200,87; --acc2:#ff9d2e; }
+  body[data-state="ready"]       { --acc:#57d9ff; --acc-rgb:87,217,255; --acc2:#2a8fff; }
+  body[data-state="recording"]   { --acc:#ff6b81; --acc-rgb:255,107,129; --acc2:#ff3355; }
+  body[data-state="waiting"]     { --acc:#ffc857; --acc-rgb:255,200,87; --acc2:#ff9d2e; }
+  body[data-state="speaking"]    { --acc:#8ceaff; --acc-rgb:140,234,255; --acc2:#2f9dff; }
 
-  /* topo */
-  .topbar { display:flex; align-items:center; justify-content:space-between; gap:10px; flex:none; }
-  .brand { display:flex; align-items:center; gap:10px; min-width:0; }
-  .brand-mark { width:38px; height:38px; border-radius:50%; flex:none; position:relative; display:grid; place-items:center;
-                border:1px solid rgba(120,200,255,.45); box-shadow:0 0 18px rgba(95,211,255,.22); }
-  .brand-mark::before { content:""; position:absolute; inset:5px; border-radius:50%; border:1px dashed rgba(120,200,255,.4); animation:spin 12s linear infinite; }
-  .brand-mark i { width:11px; height:11px; border-radius:50%; background:radial-gradient(circle at 35% 30%, #fff, #5fd3ff 48%, #1c63ff 85%); box-shadow:0 0 14px #5fd3ff; }
+  /* fundo HUD */
+  .bg { position:fixed; inset:0; z-index:0; pointer-events:none; overflow:hidden; }
+  .bg .grid {
+    position:absolute; inset:-2px; opacity:.55;
+    background-image:linear-gradient(rgba(110,200,255,.055) 1px, transparent 1px), linear-gradient(90deg, rgba(110,200,255,.055) 1px, transparent 1px);
+    background-size:44px 44px;
+    -webkit-mask-image:radial-gradient(85% 70% at 50% 42%, #000 0%, transparent 100%);
+    mask-image:radial-gradient(85% 70% at 50% 42%, #000 0%, transparent 100%);
+  }
+  .bg .glow-a, .bg .glow-b { position:absolute; width:70vmax; height:70vmax; border-radius:50%; filter:blur(70px); opacity:.30; }
+  .bg .glow-a { left:-25vmax; top:-32vmax; background:radial-gradient(circle, rgba(30,120,220,.9), transparent 65%); animation:driftA 18s ease-in-out infinite alternate; }
+  .bg .glow-b { right:-28vmax; bottom:-38vmax; background:radial-gradient(circle, rgba(20,150,210,.75), transparent 65%); animation:driftB 22s ease-in-out infinite alternate; }
+  @keyframes driftA { to { transform:translate(6vmax, 4vmax) scale(1.08); } }
+  @keyframes driftB { to { transform:translate(-5vmax, -4vmax) scale(1.06); } }
+  .bg .scan {
+    position:absolute; left:0; right:0; top:-30%; height:30%;
+    background:linear-gradient(180deg, transparent 0%, rgba(120,210,255,.035) 45%, rgba(140,225,255,.10) 50%, rgba(120,210,255,.035) 55%, transparent 100%);
+    animation:scanMove 7.5s linear infinite;
+  }
+  @keyframes scanMove { to { transform:translateY(520%); } }
+  .bg .lines { position:absolute; inset:0; opacity:.35;
+    background:repeating-linear-gradient(180deg, rgba(140,215,255,.06) 0px, rgba(140,215,255,.06) 1px, transparent 1px, transparent 3px); }
+  .bg .vignette { position:absolute; inset:0; background:radial-gradient(100% 80% at 50% 45%, transparent 45%, rgba(0,2,6,.72) 100%); }
+
+  #app {
+    position:relative; z-index:2; height:100vh; height:100dvh; max-width:600px; margin:0 auto;
+    display:flex; flex-direction:column; gap:10px;
+    padding:calc(10px + env(safe-area-inset-top)) 14px calc(10px + env(safe-area-inset-bottom));
+  }
+
+  /* ---------- topo ---------- */
+  .topbar { flex:none; display:grid; grid-template-columns:minmax(0,1fr) auto minmax(0,1fr); align-items:center; gap:8px; padding:2px 2px 0; }
+  .brand { display:flex; align-items:center; gap:9px; min-width:0; justify-self:start; }
+  .mark { width:34px; height:34px; border-radius:50%; position:relative; flex:none; display:grid; place-items:center;
+          border:1px solid rgba(var(--acc-rgb),.55); box-shadow:0 0 16px rgba(var(--acc-rgb),.28), inset 0 0 10px rgba(var(--acc-rgb),.14); }
+  .mark::before { content:""; position:absolute; inset:4px; border-radius:50%; border:1px dashed rgba(var(--acc-rgb),.55); animation:spin 14s linear infinite; }
+  .mark i { width:9px; height:9px; border-radius:50%; background:radial-gradient(circle at 35% 30%, #fff, var(--acc) 52%, var(--acc2) 100%); box-shadow:0 0 12px var(--acc); }
+  .brand h1 { margin:0; font-size:15px; font-weight:800; letter-spacing:2.6px; line-height:1; white-space:nowrap; }
+  .brand small { display:block; margin-top:4px; font-family:var(--mono); font-size:8.5px; letter-spacing:1.1px; color:var(--muted); white-space:nowrap; }
+  .brand small b { color:var(--acc); font-weight:700; }
+  .clock { text-align:center; line-height:1; margin:0; padding:0 2px; white-space:nowrap; }
+  .clock .hm { font-family:var(--mono); font-size:20px; font-weight:700; letter-spacing:1.5px; color:#dff6ff; text-shadow:0 0 14px rgba(var(--acc-rgb),.45); }
+  .clock .hm small { font-size:10px; letter-spacing:.5px; color:var(--muted); margin-left:2px; font-weight:600; }
+  .clock .dt { margin-top:4px; font-family:var(--mono); font-size:8px; letter-spacing:1.2px; color:var(--muted); white-space:nowrap; }
+  .conn { display:inline-flex; align-items:center; gap:6px; padding:7px 10px; border-radius:8px; flex:none; justify-self:end;
+          background:rgba(6,18,34,.8); border:1px solid var(--line); font-family:var(--mono); font-size:9.5px; font-weight:700; letter-spacing:1px; color:var(--muted); white-space:nowrap;
+          clip-path:polygon(8px 0, 100% 0, 100% calc(100% - 8px), calc(100% - 8px) 100%, 0 100%, 0 8px); }
+  .conn i { width:7px; height:7px; border-radius:50%; background:#6d8299; flex:none; }
+  .conn.on { color:#d9faff; border-color:rgba(84,242,176,.5); }
+  .conn.on i { background:var(--green); box-shadow:0 0 9px var(--green); }
+  .conn.warn { color:#ffe8bd; border-color:rgba(255,200,87,.55); }
+  .conn.warn i { background:var(--amber); box-shadow:0 0 9px var(--amber); animation:blink 1s infinite; }
+  .conn.err { color:#ffd7dd; border-color:rgba(255,107,129,.55); }
+  .conn.err i { background:var(--red); box-shadow:0 0 9px var(--red); }
+  @keyframes blink { 50% { opacity:.3; } }
   @keyframes spin { to { transform:rotate(360deg); } }
-  .brand h1 { margin:0; font-size:16px; font-weight:800; letter-spacing:2.6px; line-height:1; }
-  .brand small { display:block; margin-top:4px; font-size:9px; letter-spacing:.8px; color:var(--muted); }
-  .conn { display:inline-flex; align-items:center; gap:7px; padding:7px 12px; border-radius:999px; flex:none;
-          background:rgba(12,26,46,.85); border:1px solid var(--line); font-size:11px; font-weight:700; letter-spacing:.4px; color:var(--muted); }
-  .conn i { width:8px; height:8px; border-radius:50%; background:#7b8ea3; }
-  .conn.on { color:#d9f7ff; border-color:rgba(95,211,255,.45); }
-  .conn.on i { background:var(--green); box-shadow:0 0 10px var(--green); }
-  .conn.warn { color:#ffe7b8; border-color:rgba(255,200,87,.5); }
-  .conn.warn i { background:var(--amber); box-shadow:0 0 10px var(--amber); animation:blink 1s infinite; }
-  .conn.err { color:#ffd7dd; border-color:rgba(255,93,115,.5); }
-  .conn.err i { background:var(--red); box-shadow:0 0 10px var(--red); }
-  @keyframes blink { 50% { opacity:.35; } }
 
-  /* palco central */
-  .stage { flex:1; min-height:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:14px; text-align:center; padding:4px 0; }
-  .orb { position:relative; width:118px; height:118px; flex:none; display:grid; place-items:center; }
-  .orb .ring { position:absolute; border-radius:50%; pointer-events:none; }
-  .orb .r1 { inset:0; border:1px dashed rgba(120,200,255,.28); animation:spin 24s linear infinite; }
-  .orb .r2 { inset:12px; border:1.5px solid transparent; border-top-color:rgba(95,211,255,.75); border-right-color:rgba(95,211,255,.18); animation:spin 8s linear infinite; }
-  .orb .r3 { inset:24px; border:1px solid rgba(120,200,255,.2); }
-  .orb .core { width:52px; height:52px; border-radius:50%;
-               background:radial-gradient(circle at 38% 32%, #ffffff 0%, #a9edff 26%, #2f8cff 66%, #0b2a6b 100%);
-               box-shadow:0 0 26px rgba(95,211,255,.75), 0 0 60px rgba(47,140,255,.35); animation:pulse 3s ease-in-out infinite; }
-  @keyframes pulse { 50% { transform:scale(1.08); opacity:.92; } }
-  body[data-state="recording"] .orb .core { background:radial-gradient(circle at 38% 32%, #fff 0%, #ffd7dd 25%, #ff5d73 65%, #7a1022 100%); box-shadow:0 0 30px rgba(255,93,115,.85), 0 0 72px rgba(255,93,115,.4); animation:pulse .65s ease-in-out infinite; }
-  body[data-state="speaking"] .orb .core { background:radial-gradient(circle at 38% 32%, #f0fdff 0%, #8ee7ff 26%, #2f9dff 64%, #0e3180 100%); animation:pulse 1.1s ease-in-out infinite; }
-  body[data-state="speaking"] .orb .r2, body[data-state="recording"] .orb .r2 { animation-duration:2.4s; }
-  body[data-state="recording"] .orb .r2 { border-top-color:rgba(255,120,140,.9); }
-  body[data-state="offline"] .orb .core, body[data-state="reconnecting"] .orb .core { filter:saturate(.45) brightness(.75); animation-duration:5s; }
+  /* ---------- palco ---------- */
+  .stage { flex:1; min-height:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:8px; text-align:center; padding:2px 0 0; }
 
-  .state-title { font-size:21px; font-weight:800; letter-spacing:.2px; line-height:1.2; margin:0; }
-  .state-sub { font-size:13.5px; line-height:1.45; color:var(--muted); margin:-6px 0 0; max-width:330px; min-height:19px; }
+  .reactor-wrap { position:relative; flex:none; display:grid; place-items:center;
+                  width:min(70vw, 39dvh, 350px); aspect-ratio:1; margin:2px 0 2px; }
+  .halo { position:absolute; border-radius:50%; pointer-events:none; }
+  .halo.h1 { inset:-4%; border:1px solid rgba(var(--acc-rgb),.20); box-shadow:0 0 44px rgba(var(--acc-rgb),.14), inset 0 0 34px rgba(var(--acc-rgb),.10); animation:haloPulse 3.6s ease-in-out infinite; }
+  .halo.h2 { inset:-12%; border:1px dashed rgba(var(--acc-rgb),.16); animation:spin 46s linear infinite; }
+  .halo.h3 { inset:-20%; border:1px solid rgba(var(--acc-rgb),.06); }
+  @keyframes haloPulse { 50% { transform:scale(1.025); opacity:.68; } }
+  body[data-state="recording"] .halo.h1 { animation-duration:.85s; border-color:rgba(var(--acc-rgb),.55); box-shadow:0 0 60px rgba(var(--acc-rgb),.35), inset 0 0 40px rgba(var(--acc-rgb),.20); }
+  body[data-state="speaking"] .halo.h1 { animation-duration:1.2s; border-color:rgba(var(--acc-rgb),.45); }
+  body[data-state="waiting"] .halo.h1 { animation-duration:.9s; border-color:rgba(var(--acc-rgb),.45); }
+  body[data-state="offline"] .halo.h1, body[data-state="connecting"] .halo.h1, body[data-state="reconnecting"] .halo.h1 { opacity:.6; }
 
-  .card { width:100%; border-radius:18px; background:var(--card); border:1px solid var(--line); padding:14px 16px; text-align:left;
-          box-shadow:0 10px 30px rgba(0,0,0,.35), inset 0 1px 0 rgba(160,220,255,.06); }
-  .card .label { font-size:10px; font-weight:800; letter-spacing:1.3px; color:var(--cyan, #7fd8ff); text-transform:uppercase; margin-bottom:6px; }
-  .card .said { font-size:12px; color:var(--muted); margin-bottom:8px; word-break:break-word; }
-  .card .said:empty { display:none; }
-  .card .reply { font-size:15px; line-height:1.48; color:#f2fbff; word-break:break-word; min-height:22px; }
-  .card .reply.thinking { color:var(--muted); font-style:italic; }
-  .wavebox { width:100%; border-radius:16px; background:rgba(9,20,38,.6); border:1px solid rgba(120,200,255,.10); padding:6px 8px 4px; flex:none; }
-  #wave { display:block; width:100%; height:46px; }
-
-  /* rodape / botao gigante */
-  .dock { flex:none; display:flex; flex-direction:column; align-items:center; gap:9px; }
-  #talkBtn {
-    position:relative; width:100%; min-height:88px; border-radius:26px; border:none; cursor:pointer;
-    display:flex; align-items:center; justify-content:center; gap:12px; padding:16px 20px;
-    font-family:inherit; font-size:18px; font-weight:900; letter-spacing:1.2px; text-transform:uppercase; color:#04121f;
-    background:linear-gradient(180deg, #c9f5ff 0%, #7fe3ff 32%, #33a4ff 100%);
-    box-shadow:0 10px 30px rgba(45,150,255,.35), 0 0 0 1px rgba(200,245,255,.55) inset, 0 2px 0 rgba(255,255,255,.35) inset;
-    touch-action:none; user-select:none; -webkit-user-select:none; transition:transform .1s ease, filter .15s ease, box-shadow .2s ease, background .2s ease;
+  #talkBtn.reactor {
+    position:relative; width:100%; height:100%; border-radius:50%; border:0; padding:0; margin:0; background:transparent;
+    cursor:pointer; touch-action:none; user-select:none; -webkit-user-select:none; color:var(--acc);
+    font-family:var(--font); outline:none; -webkit-appearance:none; appearance:none;
+    filter:drop-shadow(0 0 calc(16px + var(--lvl, 0) * 26px) rgba(var(--acc-rgb), .38));
+    transition:transform .12s ease, filter .35s ease;
+    animation:bootIn .9s cubic-bezier(.2,.9,.25,1) both;
   }
-  #talkBtn svg { width:26px; height:26px; flex:none; }
-  #talkBtn:active { transform:scale(.982); }
-  #talkBtn.hold { background:linear-gradient(180deg, #ffe3e7 0%, #ff8b9d 34%, #ff4d68 100%); color:#2a050b;
-                  box-shadow:0 12px 38px rgba(255,80,110,.48), 0 0 0 1px rgba(255,220,226,.65) inset; animation:holdPulse .7s ease-in-out infinite; }
-  @keyframes holdPulse { 50% { transform:scale(1.015); } }
-  #talkBtn.busy { filter:saturate(.55) brightness(.82); }
-  #talkBtn.connect { background:linear-gradient(180deg, #d9ffe9 0%, #7cf0c0 34%, #22c58c 100%); color:#032017;
-                     box-shadow:0 10px 30px rgba(40,200,150,.32), 0 0 0 1px rgba(210,255,235,.55) inset; }
-  #talkBtn .lbl { display:flex; flex-direction:column; align-items:center; line-height:1.15; gap:3px; }
-  #talkBtn .lbl small { font-size:10.5px; font-weight:700; letter-spacing:.6px; text-transform:none; opacity:.72; }
-  .dock .hint { font-size:12px; color:var(--muted); text-align:center; min-height:16px; line-height:1.35; }
-  .dock .row2 { width:100%; display:flex; justify-content:center; }
-  #hangBtn { background:none; border:none; color:#ff9fb0; font-family:inherit; font-size:12px; font-weight:700; letter-spacing:.5px; padding:6px 14px; border-radius:999px; cursor:pointer; }
-  #hangBtn:hover { background:rgba(255,93,115,.1); }
-  .hidden { display:none !important; }
+  @keyframes bootIn { from { opacity:0; transform:scale(.86) rotate(-8deg); filter:blur(6px); } to { opacity:1; transform:none; } }
+  #talkBtn.pressed { transform:scale(.972); }
+  #talkBtn:focus-visible { box-shadow:0 0 0 2px rgba(var(--acc-rgb),.6); }
+  .reactor-svg { position:absolute; inset:0; width:100%; height:100%; display:block; overflow:visible;
+                 transition:opacity .35s ease, filter .35s ease; }
+  body[data-state="offline"] .reactor-svg { opacity:.72; filter:saturate(.55); }
+  body[data-state="connecting"] .reactor-svg, body[data-state="reconnecting"] .reactor-svg { opacity:.9; }
 
-  @media (max-height: 640px) {
-    .orb { width:86px; height:86px; }
-    .orb .core { width:38px; height:38px; }
-    .stage { gap:9px; }
-    .state-title { font-size:18px; }
-    #talkBtn { min-height:76px; font-size:16px; }
-    .card { padding:11px 13px; }
-    .card .reply { font-size:14px; }
+  .reactor-svg .spin { transform-box:fill-box; transform-origin:center; }
+  .spin-slow   { animation:spin 28s linear infinite; }
+  .spin-rev    { animation:spin 42s linear infinite reverse; }
+  .spin-ticks  { animation:spin 110s linear infinite; }
+  .spin-arc    { animation:spin 15s linear infinite; }
+  .spin-arc2   { animation:spin 23s linear infinite reverse; }
+  .spin-rev2   { animation:spin 13s linear infinite reverse; }
+  body[data-state="connecting"] .spin-arc, body[data-state="reconnecting"] .spin-arc { animation-duration:4.2s; }
+  body[data-state="connecting"] .spin-ticks, body[data-state="reconnecting"] .spin-ticks { animation-duration:34s; }
+  body[data-state="recording"] .spin-slow { animation-duration:7s; }
+  body[data-state="recording"] .spin-arc  { animation-duration:3.0s; }
+  body[data-state="recording"] .spin-arc2 { animation-duration:5s; }
+  body[data-state="recording"] .spin-ticks{ animation-duration:24s; }
+  body[data-state="recording"] .spin-rev  { animation-duration:15s; }
+  body[data-state="recording"] .spin-rev2 { animation-duration:3.4s; }
+  body[data-state="waiting"] .spin-arc { animation-duration:2.1s; }
+  body[data-state="waiting"] .spin-slow { animation-duration:5s; }
+  body[data-state="waiting"] .spin-rev2 { animation-duration:4s; }
+  body[data-state="speaking"] .spin-arc { animation-duration:5.2s; }
+  body[data-state="speaking"] .spin-slow { animation-duration:11s; }
+  body[data-state="speaking"] .spin-rev2 { animation-duration:4.2s; }
+  body[data-state="speaking"] .spin-arc2 { animation-duration:9s; }
+
+  .r-outer { fill:none; stroke:rgba(var(--acc-rgb),.30); stroke-width:1.5; }
+  .r-dash  { fill:none; stroke:rgba(var(--acc-rgb),.42); stroke-width:2; stroke-dasharray:2 9; }
+  .r-arcs  { fill:none; stroke:rgba(var(--acc-rgb),.38); stroke-width:4; stroke-dasharray:120 86 40 80 170 95; stroke-linecap:butt; }
+  .r-blue  { fill:none; stroke:url(#ringG); stroke-width:12; stroke-dasharray:184 570; stroke-linecap:round; opacity:.95; }
+  .r-blue2 { fill:none; stroke:url(#ringG); stroke-width:12; stroke-dasharray:66 688; stroke-linecap:round; opacity:.72; }
+  .r-orange{ fill:none; stroke:#ffb547; stroke-width:3.2; stroke-dasharray:52 627; stroke-linecap:round; opacity:.95; }
+  .r-fine  { fill:none; stroke:rgba(var(--acc-rgb),.42); stroke-width:1.4; stroke-dasharray:1.5 5.4; }
+  .r-thick { fill:none; stroke:url(#ringG); stroke-width:10; stroke-dasharray:404 149; stroke-linecap:round; opacity:.92;
+             transform-box:fill-box; transform-origin:center; transform:scale(calc(1 + var(--lvl, 0) * .028)); transition:transform .09s linear; }
+  .r-disc  { fill:url(#coreG); opacity:.94; }
+  .r-disc-ring { fill:none; stroke:rgba(var(--acc-rgb),.55); stroke-width:2; }
+  .r-inner { fill:none; stroke:rgba(var(--acc-rgb),.42); stroke-width:1.2; stroke-dasharray:3 5; }
+  .r-inner2{ fill:none; stroke:rgba(var(--acc-rgb),.16); stroke-width:1; }
+  #ticks line { stroke:var(--acc); stroke-width:1.3; opacity:.55; }
+  #ticks line.major { stroke-width:2; opacity:.85; }
+
+  .radar { position:absolute; inset:19%; border-radius:50%; pointer-events:none;
+           background:conic-gradient(from 0deg, rgba(var(--acc-rgb),0) 0deg, rgba(var(--acc-rgb),.22) 34deg, rgba(var(--acc-rgb),0) 62deg, rgba(var(--acc-rgb),0) 360deg);
+           -webkit-mask-image:radial-gradient(circle, transparent 57%, #000 60%, #000 97%, transparent 100%);
+           mask-image:radial-gradient(circle, transparent 57%, #000 60%, #000 97%, transparent 100%);
+           animation:spin 8s linear infinite; opacity:.75; }
+  body[data-state="recording"] .radar { animation-duration:1.8s; opacity:1; }
+  body[data-state="waiting"] .radar { animation-duration:1.3s; opacity:1; }
+  body[data-state="speaking"] .radar { animation-duration:3s; opacity:.95; }
+  body[data-state="offline"] .radar { opacity:.35; }
+
+  .orb-center { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; pointer-events:none; text-align:center; padding:0 24%; }
+  .orb-brand { font-weight:800; font-size:clamp(14px, 4.5vw, 21px); letter-spacing:1.4px; line-height:1; color:#f4fcff;
+               text-shadow:0 0 12px rgba(var(--acc-rgb),.9), 0 0 26px rgba(var(--acc-rgb),.5); white-space:nowrap; }
+  .orb-rule { width:56%; height:1px; margin:7px 0 6px; background:linear-gradient(90deg, transparent, rgba(var(--acc-rgb),.85), transparent); opacity:.85; }
+  .orb-state { font-family:var(--mono); font-size:clamp(8px, 2.3vw, 10px); font-weight:700; letter-spacing:1.6px; color:var(--acc); text-shadow:0 0 10px rgba(var(--acc-rgb),.6); }
+  .orb-sub { margin-top:3px; font-family:var(--mono); font-size:clamp(7px, 1.9vw, 8.5px); letter-spacing:1px; color:var(--muted); white-space:nowrap; }
+  body[data-state="recording"] .orb-state { animation:blink .8s ease-in-out infinite; }
+
+  .ripple { position:absolute; inset:0; border-radius:50%; border:2px solid rgba(var(--acc-rgb),.65); pointer-events:none; animation:ripple .7s ease-out forwards; }
+  @keyframes ripple { from { transform:scale(.86); opacity:.85; } to { transform:scale(1.22); opacity:0; } }
+
+  /* estado (texto abaixo do reator) */
+  .readout { flex:none; text-align:center; padding:0 6px; }
+  .readout h2 { margin:0; font-size:19px; font-weight:800; letter-spacing:.3px; line-height:1.2; color:#f0fbff; text-shadow:0 0 18px rgba(var(--acc-rgb),.35); }
+  .readout p { margin:5px auto 0; font-size:12px; line-height:1.4; color:var(--muted); max-width:360px; min-height:17px; }
+  .readout h2.swap { animation:swapIn .32s ease both; }
+  @keyframes swapIn { from { opacity:0; transform:translateY(4px); } to { opacity:1; transform:none; } }
+
+  /* ---------- paineis HUD ---------- */
+  .hud-card { position:relative; width:100%; flex:none; background:linear-gradient(160deg, rgba(8,26,46,.78), rgba(4,14,26,.72));
+              border:1px solid var(--line); padding:9px 12px 10px; overflow:hidden;
+              -webkit-backdrop-filter:blur(6px); backdrop-filter:blur(6px);
+              clip-path:polygon(12px 0, 100% 0, 100% calc(100% - 12px), calc(100% - 12px) 100%, 0 100%, 0 12px);
+              box-shadow:0 8px 26px rgba(0,0,0,.35), inset 0 1px 0 rgba(170,225,255,.06); }
+  .hud-card::before { content:""; position:absolute; left:0; top:0; width:28px; height:2px; background:var(--acc); opacity:.85; box-shadow:0 0 10px rgba(var(--acc-rgb),.8); }
+  .hud-card::after { content:""; position:absolute; right:0; bottom:0; width:28px; height:2px; background:var(--acc); opacity:.65; box-shadow:0 0 10px rgba(var(--acc-rgb),.6); }
+  .card-head { display:flex; align-items:center; gap:6px; font-family:var(--mono); font-size:8px; font-weight:700; letter-spacing:1.5px; color:var(--acc); opacity:.95; margin-bottom:6px; }
+  .card-head .dot { width:5px; height:5px; border-radius:50%; background:var(--acc); box-shadow:0 0 8px var(--acc); flex:none; }
+  .card-head .tag { margin-left:auto; color:var(--dim); letter-spacing:1.1px; font-weight:600; }
+  .talk-card { text-align:left; }
+  .talk-card .said-row { display:flex; gap:7px; align-items:baseline; font-size:11.5px; color:var(--muted); min-height:0; margin-bottom:4px; }
+  .talk-card .said-row:empty, .talk-card .said-row.hidden { display:none; }
+  .talk-card .who { flex:none; font-family:var(--mono); font-size:8px; font-weight:700; letter-spacing:1px; color:var(--muted); opacity:.85; }
+  .talk-card .reply-row { display:flex; gap:7px; align-items:baseline; }
+  .talk-card .who.j { color:var(--acc); }
+  .talk-card .reply { flex:1; font-size:13.5px; line-height:1.42; color:#f1fbff; word-break:break-word; max-height:82px; overflow-y:auto; scrollbar-width:thin; scrollbar-color:rgba(var(--acc-rgb),.35) transparent; }
+  .talk-card .reply.thinking { color:var(--muted); font-style:italic; }
+  .talk-card .reply.swap { animation:swapIn .28s ease both; }
+  .talk-card .said { flex:1; word-break:break-word; overflow:hidden; text-overflow:ellipsis; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; }
+  .said-txt { color:#bfe6ff; }
+
+  .wave-card { padding:7px 12px 8px; }
+  .wave-card .card-head { margin-bottom:2px; }
+  .wave-card canvas { display:block; width:100%; height:34px; }
+
+  /* ---------- controles / rodape ---------- */
+  .dock { flex:none; display:flex; flex-direction:column; gap:8px; align-items:center; }
+  .mode-row { width:100%; display:flex; align-items:center; gap:10px; }
+  .mode-label { font-family:var(--mono); font-size:8px; font-weight:700; letter-spacing:1.4px; color:var(--dim); white-space:nowrap; }
+  .seg { position:relative; flex:1; display:flex; padding:3px; border-radius:12px; background:rgba(5,16,30,.85); border:1px solid var(--line); height:40px;
+         clip-path:polygon(9px 0, 100% 0, 100% calc(100% - 9px), calc(100% - 9px) 100%, 0 100%, 0 9px); }
+  .seg-thumb { position:absolute; top:3px; bottom:3px; left:3px; width:calc(50% - 3px); border-radius:9px;
+               background:linear-gradient(180deg, rgba(var(--acc-rgb),.30), rgba(var(--acc-rgb),.13)); border:1px solid rgba(var(--acc-rgb),.55);
+               box-shadow:0 0 18px rgba(var(--acc-rgb),.25), inset 0 1px 0 rgba(255,255,255,.12);
+               transition:transform .26s cubic-bezier(.3,.9,.3,1), background .3s; }
+  .seg[data-mode="hands"] .seg-thumb { transform:translateX(100%); }
+  .seg-btn { position:relative; z-index:1; flex:1; border:0; background:none; color:var(--muted); font-family:var(--font); font-weight:800; font-size:12px;
+             letter-spacing:1.1px; cursor:pointer; display:flex; align-items:center; justify-content:center; gap:6px; padding:0; outline:none; }
+  .seg-btn svg { width:15px; height:15px; flex:none; }
+  .seg-btn.active { color:#f2fcff; text-shadow:0 0 12px rgba(var(--acc-rgb),.7); }
+  .seg-btn:active { transform:scale(.97); }
+  .dock-actions { width:100%; display:flex; align-items:center; justify-content:center; gap:10px; }
+  .ghost { background:rgba(7,20,36,.6); border:1px solid var(--line2); color:var(--muted); font-family:var(--mono); font-size:8.5px; font-weight:700; letter-spacing:1.2px;
+           padding:8px 14px; border-radius:8px; cursor:pointer; display:inline-flex; align-items:center; gap:6px; transition:border-color .2s, color .2s, background .2s; }
+  .ghost svg { width:12px; height:12px; }
+  .ghost:hover, .ghost:active { color:#eaf8ff; border-color:rgba(var(--acc-rgb),.45); background:rgba(var(--acc-rgb),.08); }
+  .ghost.danger:hover, .ghost.danger:active { color:#ffd7dd; border-color:rgba(255,107,129,.55); background:rgba(255,107,129,.08); }
+  .ghost[disabled] { opacity:.35; pointer-events:none; }
+  .hint { font-family:var(--mono); font-size:8.5px; letter-spacing:1.1px; color:var(--muted); text-align:center; min-height:12px; text-transform:uppercase; }
+
+  @media (max-width: 480px) {
+    .brand small { display:none; }
+    .brand h1 { font-size:13.5px; letter-spacing:1.9px; }
+    .mark { width:30px; height:30px; }
+  }
+  @media (max-width: 380px) {
+    .brand h1 { font-size:12.5px; letter-spacing:1.6px; }
+    .brand { gap:6px; }
+    .mark { width:26px; height:26px; }
+    .clock .hm { font-size:16px; letter-spacing:.6px; }
+    .clock .dt { font-size:7px; letter-spacing:.5px; }
+    .conn { font-size:8px; padding:6px 6px; gap:4px; letter-spacing:.6px; }
+    .mode-label { display:none; }
+  }
+  @media (max-height: 720px) {
+    #app { gap:7px; padding-top:calc(7px + env(safe-area-inset-top)); padding-bottom:calc(7px + env(safe-area-inset-bottom)); }
+    .reactor-wrap { width:min(58vw, 35dvh, 300px); }
+    .readout h2 { font-size:17px; }
+    .readout p { font-size:11px; margin-top:3px; }
+    .talk-card .reply { max-height:62px; font-size:12.5px; }
+    .wave-card canvas { height:26px; }
+    .seg { height:36px; }
+    .hint { display:none; }
+  }
+  @media (max-height: 610px) {
+    .wave-card { display:none; }
+    .reactor-wrap { width:min(54vw, 36dvh, 260px); }
+    .readout p { display:none; }
+    .talk-card .reply { max-height:54px; }
+  }
+  @media (min-width: 700px) and (min-height: 780px) {
+    .reactor-wrap { width:min(44vw, 40dvh, 360px); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .bg .scan, .bg .glow-a, .bg .glow-b, .halo.h2, .spin, .radar, .mark::before { animation:none !important; }
+    #talkBtn.reactor { animation:none; }
   }
 </style>
 </head>
 <body data-state="offline">
+<div class="bg" aria-hidden="true">
+  <div class="glow-a"></div><div class="glow-b"></div>
+  <div class="grid"></div><div class="scan"></div><div class="lines"></div><div class="vignette"></div>
+</div>
+
 <div id="app">
   <header class="topbar">
     <div class="brand">
-      <div class="brand-mark"><i></i></div>
+      <div class="mark" aria-hidden="true"><i></i></div>
       <div>
         <h1>J.A.R.V.I.S.</h1>
-        <small>Linha direta · seu assistente no PC</small>
+        <small><b id="sysText">SISTEMA ONLINE</b> · LINHA DIRETA</small>
       </div>
     </div>
-    <div class="conn" id="connChip"><i></i><span id="connText">Offline</span></div>
+    <div class="clock" aria-label="Relógio">
+      <div class="hm"><span id="clockHM">--:--</span><small id="clockSec">:--</small></div>
+      <div class="dt" id="clockDate">—</div>
+    </div>
+    <div class="conn" id="connChip"><i></i><span id="connText">OFFLINE</span></div>
   </header>
 
   <main class="stage">
-    <div class="orb" aria-hidden="true">
-      <div class="ring r1"></div><div class="ring r2"></div><div class="ring r3"></div>
-      <div class="core"></div>
+    <div class="reactor-wrap" id="reactorWrap">
+      <div class="halo h3"></div>
+      <div class="halo h2"></div>
+      <div class="halo h1"></div>
+      <button id="talkBtn" class="reactor" type="button" aria-label="J.A.R.V.I.S. — toque para falar">
+        <svg class="reactor-svg" viewBox="0 0 320 320" aria-hidden="true" focusable="false">
+          <defs>
+            <radialGradient id="coreG" cx="50%" cy="46%" r="56%">
+              <stop offset="0%" stop-color="#c9f2ff" stop-opacity=".92"/>
+              <stop offset="34%" stop-color="#2f8cff" stop-opacity=".50"/>
+              <stop offset="68%" stop-color="#0a2340" stop-opacity=".92"/>
+              <stop offset="100%" stop-color="#030b16" stop-opacity="1"/>
+            </radialGradient>
+            <linearGradient id="ringG" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#c9f2ff"/>
+              <stop offset="42%" stop-color="#3ab6ff"/>
+              <stop offset="100%" stop-color="#1454d8"/>
+            </linearGradient>
+            <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+              <feGaussianBlur stdDeviation="3.4" result="b"/>
+              <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+            </filter>
+          </defs>
+          <circle class="r-outer" cx="160" cy="160" r="154"/>
+          <g class="spin spin-slow"><circle class="r-dash" cx="160" cy="160" r="146"/></g>
+          <g class="spin spin-rev"><circle class="r-arcs" cx="160" cy="160" r="136"/></g>
+          <g id="ticks" class="spin spin-ticks"></g>
+          <g class="spin spin-arc"><circle class="r-blue" cx="160" cy="160" r="120" filter="url(#glow)"/></g>
+          <g class="spin spin-arc2"><circle class="r-orange" cx="160" cy="160" r="108"/></g>
+          <g class="spin spin-rev2"><circle class="r-fine" cx="160" cy="160" r="100"/></g>
+          <g class="spin spin-arc2"><circle class="r-blue2" cx="160" cy="160" r="120" filter="url(#glow)"/></g>
+          <circle class="r-thick" cx="160" cy="160" r="88" filter="url(#glow)"/>
+          <circle class="r-inner2" cx="160" cy="160" r="82"/>
+          <circle class="r-disc" cx="160" cy="160" r="78"/>
+          <circle class="r-disc-ring" cx="160" cy="160" r="78"/>
+          <circle class="r-inner" cx="160" cy="160" r="69"/>
+        </svg>
+        <span class="radar" aria-hidden="true"></span>
+        <span class="orb-center" aria-hidden="true">
+          <span class="orb-brand">J.A.R.V.I.S.</span>
+          <span class="orb-rule"></span>
+          <span class="orb-state" id="orbState">OFFLINE</span>
+          <span class="orb-sub" id="orbSub">TOQUE PARA INICIAR</span>
+        </span>
+      </button>
     </div>
-    <h2 class="state-title" id="stateTitle">Pronto para conectar</h2>
-    <p class="state-sub" id="stateSub">Toque no botão abaixo para conectar ao Jarvis. Depois é só segurar o botão e falar.</p>
 
-    <div class="card" id="talkCard">
-      <div class="label" id="cardLabel">J.A.R.V.I.S.</div>
-      <div class="said" id="said"></div>
-      <div class="reply" id="reply">Olá, chefe. Estou aqui quando você quiser.</div>
+    <div class="readout">
+      <h2 id="stateTitle">Sistema em espera</h2>
+      <p id="stateSub">Toque no reator J.A.R.V.I.S. para conectar ao seu PC.</p>
     </div>
 
-    <div class="wavebox"><canvas id="wave" width="680" height="92"></canvas></div>
+    <section class="hud-card talk-card" id="talkCard" aria-live="polite">
+      <div class="card-head"><span class="dot"></span><span>COMUNICAÇÃO</span><span class="tag">CANAL SEGURO</span></div>
+      <div class="said-row hidden" id="saidRow"><span class="who">VOCÊ</span><span class="said said-txt" id="said"></span></div>
+      <div class="reply-row"><span class="who j">J.A.R.V.I.S.</span><span class="reply" id="reply">Olá, chefe. Estou aqui — toque no reator e fale comigo.</span></div>
+    </section>
+
+    <section class="hud-card wave-card">
+      <div class="card-head"><span class="dot"></span><span>ÁUDIO</span><span class="tag" id="waveTag">EM ESPERA</span></div>
+      <canvas id="wave" width="680" height="96"></canvas>
+    </section>
   </main>
 
   <footer class="dock">
-    <button id="talkBtn" type="button" aria-label="Falar com o Jarvis">
-      <svg id="btnIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><path d="M12 17v4"/><path d="M8 21h8"/></svg>
-      <span class="lbl"><span id="talkLabel">CONECTAR AO JARVIS</span><small id="talkSub">toque para iniciar</small></span>
-    </button>
-    <div class="hint" id="hint">Sem conexão agora</div>
-    <div class="row2"><button id="hangBtn" type="button" class="hidden">Desconectar</button></div>
+    <div class="mode-row">
+      <div class="mode-label">MODO DE ESCUTA</div>
+      <div class="seg" id="modeSeg" data-mode="touch" role="tablist" aria-label="Modo de escuta">
+        <span class="seg-thumb" aria-hidden="true"></span>
+        <button class="seg-btn active" id="modeTouch" type="button" role="tab" aria-selected="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a3 3 0 0 0-3 3v5a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3z"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v3"/></svg>
+          TOQUE
+        </button>
+        <button class="seg-btn" id="modeHands" type="button" role="tab" aria-selected="false">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 13a8 8 0 0 1 16 0"/><rect x="7" y="13" width="4" height="7" rx="1.6"/><rect x="13" y="13" width="4" height="7" rx="1.6"/></svg>
+          VIVA-VOZ
+        </button>
+      </div>
+    </div>
+    <div class="dock-actions">
+      <button class="ghost" id="clearBtn" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16"/><path d="M9 7V4h6v3"/><path d="M6 7l1 13h10l1-13"/></svg>
+        LIMPAR
+      </button>
+      <button class="ghost danger" id="hangBtn" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 14c5-4 11-4 16 0"/><path d="M7 12l-2 3 3 2"/><path d="M17 12l2 3-3 2"/></svg>
+        DESCONECTAR
+      </button>
+    </div>
+    <div class="hint" id="hint">TOQUE PARA CONECTAR</div>
   </footer>
 </div>
 
@@ -167,184 +409,250 @@
   'use strict';
   var $ = function (id) { return document.getElementById(id); };
   var params = new URLSearchParams(location.search);
-  var K = params.get('k') || localStorage.getItem('jarvis_phone_k') || '';
-  if (params.get('k')) { try { localStorage.setItem('jarvis_phone_k', K); } catch (e) {} }
+  var K = params.get('k') || '';
+  try {
+    if (K) localStorage.setItem('jarvis_phone_k', K);
+    else K = localStorage.getItem('jarvis_phone_k') || '';
+  } catch (e) {}
 
-  var ws = null, ctx = null, micStream = null, proc = null, srcNode = null;
-  var rec = false, chunks = [], inRate = 48000;
+  /* ================= estado ================= */
   var state = 'offline';
-  var wantConnected = false, closingByUs = false, reconnectTimer = null, reconnectAttempts = 0;
-  var playChain = Promise.resolve(), nextPlay = 0;
-  var lastPong = 0;
-  var wakeLock = null;
-  var talkBtn = $('talkBtn'), hangBtn = $('hangBtn');
+  var stateSince = performance.now();
+  var mode = 'touch';
+  try { mode = localStorage.getItem('jarvis_phone_mode') === 'hands' ? 'hands' : 'touch'; } catch (e) {}
 
-  /* mantem a tela acesa durante a chamada: evita o navegador congelar a pagina (e o audio chegar atrasado) */
-  function keepAwake() {
+  var wantConnected = false, connecting = false, closingByUs = false;
+  var ws = null, reconnectTimer = null, reconnectAttempts = 0, lastPong = 0, pendingAuto = false;
+  var handsPaused = false, vadGraceUntil = 0;
+  var greeted = false, lastTitle = '', lastReply = '', lastSaid = '', replyBeforeRec = '';
+
+  var body = document.body, talkBtn = $('talkBtn'), replyEl = $('reply'), saidEl = $('said');
+  var orbStateEl = $('orbState'), orbSubEl = $('orbSub'), titleEl = $('stateTitle'), subEl = $('stateSub');
+  var hintEl = $('hint'), waveTagEl = $('waveTag'), connChip = $('connChip'), connText = $('connText');
+
+  /* ================= audio ================= */
+  var AC = window.AudioContext || window.webkitAudioContext;
+  var ctx = null, micStream = null, micSource = null, proc = null, zeroGain = null;
+  var speakAnalyser = null, speakBuf = null;
+  var inRate = 48000;
+  var rec = false, recAuto = false, chunks = [], preRoll = [], recStart = 0, vadRms = 0, vadAbove = 0, vadLastVoice = 0, noiseFloor = 0.004;
+  var micLevel = 0, playLevel = 0;
+  var pendingAudioJobs = 0, activeSources = 0, playChain = Promise.resolve(), nextPlay = 0, playGen = 0, lastAudioActivity = 0;
+  var liveSources = new Set();
+  var turnActive = false, serverDone = false, gotAudio = false, turnSpeech = '', suppressAudio = false, suppressTimer = null;
+  var press = null, kb = null, rippleAt = 0;
+
+  function ensureCtx() {
     try {
-      if (!('wakeLock' in navigator) || document.visibilityState !== 'visible' || wakeLock) return;
-      navigator.wakeLock.request('screen').then(function (wl) {
-        wakeLock = wl;
-        try { wl.addEventListener('release', function () { wakeLock = null; }); } catch (e) {}
-      }).catch(function () { wakeLock = null; });
-    } catch (e) {}
+      if (!ctx) { if (!AC) return null; ctx = new AC(); }
+      if (ctx.state === 'suspended') { var p = ctx.resume(); if (p && p.catch) p.catch(function () {}); }
+      return ctx;
+    } catch (e) { return ctx; }
   }
-  function releaseWake() { try { if (wakeLock) wakeLock.release(); } catch (e) {} wakeLock = null; }
-  function blip(freq) {
-    try {
-      if (!ctx) return;
-      var o = ctx.createOscillator(), g = ctx.createGain();
-      o.type = 'sine'; o.frequency.value = freq || 920;
-      g.gain.setValueAtTime(0.0001, ctx.currentTime);
-      g.gain.exponentialRampToValueAtTime(0.07, ctx.currentTime + 0.02);
-      g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.16);
-      o.connect(g); g.connect(ctx.destination);
-      o.start(); o.stop(ctx.currentTime + 0.18);
-    } catch (e) {}
+  function micLive() {
+    try { return !!(micStream && micStream.getAudioTracks().some(function (t) { return t.readyState === 'live'; })); } catch (e) { return false; }
   }
-
-  var TALK_MAIN = {
-    offline: ['CONECTAR AO JARVIS', 'toque para iniciar'],
-    connecting: ['CONECTANDO...', 'abrindo o canal'],
-    reconnecting: ['RECONECTANDO...', 'aguarde um instante'],
-    ready: ['SEGURE PARA FALAR', 'solte para enviar'],
-    recording: ['OUVINDO...', 'solte para enviar'],
-    waiting: ['PENSANDO...', 'aguarde a resposta'],
-    speaking: ['JARVIS FALANDO', 'aguarde terminar']
-  };
-  var STATE_TITLE = {
-    offline: 'Pronto para conectar',
-    connecting: 'Chamando o Jarvis...',
-    reconnecting: 'Reconectando...',
-    ready: 'Pode falar, chefe',
-    recording: 'Ouvindo você...',
-    waiting: 'Pensando...',
-    speaking: 'Jarvis falando...'
-  };
-  var STATE_SUB = {
-    offline: 'Toque no botão abaixo para conectar ao Jarvis. Depois é só segurar o botão e falar.',
-    connecting: 'Abrindo o canal seguro com o seu PC.',
-    reconnecting: 'A conexão caiu. Estou tentando de novo sozinho — não precisa fazer nada.',
-    ready: 'Segure o botão grande, fale e solte para enviar.',
-    recording: 'Fale normalmente. Solte o botão quando terminar.',
-    waiting: 'Transcrevendo e preparando a resposta...',
-    speaking: 'Aguarde a resposta terminar para falar de novo.'
-  };
-  var HINT = {
-    offline: 'Sem conexão agora',
-    connecting: 'Conectando ao seu PC',
-    reconnecting: 'Reconectando automaticamente',
-    ready: 'Segure e fale · solte para enviar',
-    recording: 'Gravando sua voz...',
-    waiting: 'Processando seu pedido',
-    speaking: 'Ouvindo a resposta'
-  };
-
-  function setLinkChip(kind, text) {
-    var chip = $('connChip');
-    chip.classList.remove('on', 'warn', 'err');
-    if (kind) chip.classList.add(kind);
-    $('connText').textContent = text;
+  function tearMicNodes() {
+    if (proc) { try { proc.onaudioprocess = null; proc.disconnect(); } catch (e) {} proc = null; }
+    if (micSource) { try { micSource.disconnect(); } catch (e) {} micSource = null; }
+    if (zeroGain) { try { zeroGain.disconnect(); } catch (e) {} zeroGain = null; }
   }
-
-  function setState(s, extra) {
-    state = s;
-    document.body.dataset.state = s;
-    var t = TALK_MAIN[s] || TALK_MAIN.offline;
-    $('talkLabel').textContent = t[0];
-    $('talkSub').textContent = t[1];
-    $('stateTitle').textContent = STATE_TITLE[s] || '';
-    $('stateSub').textContent = extra || STATE_SUB[s] || '';
-    $('hint').textContent = HINT[s] || '';
-    talkBtn.classList.toggle('connect', s === 'offline' || s === 'reconnecting');
-    talkBtn.classList.toggle('busy', s === 'connecting' || s === 'waiting' || s === 'speaking' || s === 'reconnecting');
-    talkBtn.classList.toggle('hold', s === 'recording');
-    hangBtn.classList.toggle('hidden', !(s === 'ready' || s === 'recording' || s === 'waiting' || s === 'speaking'));
-    if (s === 'offline') setLinkChip('', 'Offline');
-    else if (s === 'connecting' || s === 'reconnecting') setLinkChip('warn', s === 'connecting' ? 'Conectando' : 'Reconectando');
-    else setLinkChip('on', 'Online');
+  function releaseMic() {
+    tearMicNodes();
+    if (micStream) { try { micStream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {} micStream = null; }
   }
-
-  function setReply(text, thinking) {
-    var el = $('reply');
-    el.textContent = text || '';
-    el.classList.toggle('thinking', !!thinking);
-  }
-  function setSaid(text) { $('said').textContent = text ? ('Você: ' + text) : ''; }
-
-  function updateClock() {
-    var d = new Date();
-    var c = $('clock'); if (c) c.textContent = d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
-  }
-
-  /* ---------- audio ---------- */
-  async function ensureAudio() {
-    if (!ctx) { var AC = window.AudioContext || window.webkitAudioContext; ctx = new AC(); }
-    if (ctx.state === 'suspended') { try { await ctx.resume(); } catch (e) {} }
+  function onAudioBlock(ev) {
+    var d = ev.inputBuffer.getChannelData(0);
+    var sum = 0, n = 0, i;
+    for (i = 0; i < d.length; i += 4) { sum += d[i] * d[i]; n++; }
+    var rms = Math.sqrt(sum / Math.max(1, n));
+    micLevel = micLevel * 0.55 + Math.min(1, rms * 7.5) * 0.45;
+    vadRms = vadRms * 0.45 + rms * 0.55;
+    if (rec) chunks.push(new Float32Array(d));
+    if (mode === 'hands' && state === 'ready' && !handsPaused && performance.now() >= vadGraceUntil) {
+      preRoll.push(new Float32Array(d));
+      if (preRoll.length > 4) preRoll.shift();
+    }
   }
   async function ensureMic() {
-    if (micStream && micStream.getAudioTracks().some(function (t) { return t.readyState === 'live'; })) return true;
-    // audio cru do microfone: o processamento de "chamada" do navegador (cancelamento de eco/ruido)
-    // distorce a voz e piora o Whisper. Como aqui e aperta-e-fala, capturamos o som mais limpo possivel.
+    if (micLive()) return true;
+    tearMicNodes();
+    if (!ensureCtx()) return false;
     try {
       micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 } });
     } catch (e1) {
       try { micStream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
-      catch (e) {
-        setState('offline', 'Preciso da permissão do microfone. Toque no botão de novo e permita o acesso.');
-        setLinkChip('err', 'Sem microfone');
+      catch (e2) {
+        setLink('err', 'SEM MICROFONE');
+        setReply('Preciso da permissão do microfone. Toque no reator de novo e permita o acesso.', false);
         return false;
       }
     }
     inRate = ctx.sampleRate || 48000;
-    try { srcNode = ctx.createMediaStreamSource(micStream); } catch (e) { srcNode = null; }
-    proc = ctx.createScriptProcessor(2048, 1, 1);
-    proc.onaudioprocess = function (ev) { if (!rec) return; chunks.push(new Float32Array(ev.inputBuffer.getChannelData(0))); };
-    var zero = ctx.createGain(); zero.gain.value = 0;
-    if (srcNode) { srcNode.connect(proc); proc.connect(zero); zero.connect(ctx.destination); }
+    try {
+      micSource = ctx.createMediaStreamSource(micStream);
+      proc = ctx.createScriptProcessor(2048, 1, 1);
+      proc.onaudioprocess = onAudioBlock;
+      zeroGain = ctx.createGain(); zeroGain.gain.value = 0;
+      micSource.connect(proc); proc.connect(zeroGain); zeroGain.connect(ctx.destination);
+    } catch (e) { tearMicNodes(); }
+    noiseFloor = 0.004; vadRms = 0; vadAbove = 0; preRoll = []; rec = false; chunks = [];
     return true;
   }
-
-  function stopMic() {
-    rec = false; chunks = [];
-    if (proc) { try { proc.disconnect(); } catch (e) {} proc.onaudioprocess = null; proc = null; }
-    if (srcNode) { try { srcNode.disconnect(); } catch (e) {} srcNode = null; }
-    if (micStream) { try { micStream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {} micStream = null; }
+  function ensureSpeakAnalyser() {
+    if (!ctx) return;
+    if (!speakAnalyser) {
+      try {
+        speakAnalyser = ctx.createAnalyser();
+        speakAnalyser.fftSize = 256;
+        speakAnalyser.connect(ctx.destination);
+      } catch (e) { speakAnalyser = null; }
+    }
+  }
+  function blip(freq, vol) {
+    try {
+      if (!ensureCtx()) return;
+      var o = ctx.createOscillator(), g = ctx.createGain();
+      o.type = 'sine'; o.frequency.value = freq || 960;
+      g.gain.setValueAtTime(0.0001, ctx.currentTime);
+      g.gain.exponentialRampToValueAtTime(vol || 0.045, ctx.currentTime + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.14);
+      o.connect(g); g.connect(ctx.destination);
+      o.start(); o.stop(ctx.currentTime + 0.16);
+    } catch (e) {}
   }
 
-  /* ---------- websocket ---------- */
+  /* ================= textos / UI ================= */
+  function setLink(kind, text) {
+    connChip.classList.remove('on', 'warn', 'err');
+    if (kind) connChip.classList.add(kind);
+    connText.textContent = text;
+    $('sysText').textContent = kind === 'on' ? 'SISTEMA ONLINE' : (kind === 'warn' ? 'CONECTANDO' : 'SISTEMA EM ESPERA');
+  }
+  function copyForState() {
+    var hands = (mode === 'hands'), st = state;
+    if (st === 'offline') return {
+      title: 'Sistema em espera',
+      sub: hands ? 'Toque no reator J.A.R.V.I.S. para conectar. Depois é só falar no viva-voz, sem tocar.' : 'Toque no reator J.A.R.V.I.S. para conectar ao seu PC.',
+      orb: 'OFFLINE', orbSub: hands ? 'VIVA-VOZ' : 'TOQUE PARA INICIAR', hint: 'TOQUE PARA CONECTAR', wave: 'EM ESPERA'
+    };
+    if (st === 'connecting') return { title: 'Conectando...', sub: 'Abrindo o canal seguro com o seu PC.', orb: 'CONECTANDO', orbSub: 'AGUARDE', hint: 'ESTABELECENDO CONEXÃO', wave: 'CONECTANDO' };
+    if (st === 'reconnecting') return { title: 'Reconectando...', sub: 'A conexão caiu — estou tentando sozinho. Toque no reator para tentar agora.', orb: 'SEM SINAL', orbSub: 'RECONECTANDO', hint: 'TOQUE PARA TENTAR AGORA', wave: 'RECONECTANDO' };
+    if (st === 'recording') {
+      if (hands && recAuto) return { title: 'Ouvindo você...', sub: 'Fale normalmente — envio sozinho quando você parar. Toque para enviar agora.', orb: 'OUVINDO', orbSub: 'VIVA-VOZ', hint: 'PODE FALAR', wave: 'GRAVANDO' };
+      return { title: 'Ouvindo você...', sub: 'Fale normalmente. Toque no reator para enviar — ou segure e solte.', orb: 'OUVINDO', orbSub: 'TOQUE PARA ENVIAR', hint: 'TOQUE PARA ENVIAR', wave: 'GRAVANDO' };
+    }
+    if (st === 'waiting') return { title: 'Processando...', sub: hands ? 'Transcrevendo e preparando a resposta. No viva-voz eu volto a ouvir sozinho.' : 'Transcrevendo e preparando a resposta.', orb: 'PROCESSANDO', orbSub: 'AGUARDE', hint: 'TOQUE PARA CANCELAR', wave: 'PROCESSANDO' };
+    if (st === 'speaking') return { title: 'J.A.R.V.I.S. respondendo', sub: hands ? 'Toque no reator para interromper. No viva-voz eu volto a ouvir quando a fala terminar.' : 'Toque no reator para interromper a fala.', orb: 'FALANDO', orbSub: 'J.A.R.V.I.S.', hint: 'TOQUE PARA INTERROMPER', wave: 'ÁUDIO' };
+    if (hands) {
+      if (handsPaused) return { title: 'Viva-voz pausado', sub: 'Microfone em espera. Toque no reator para voltar a ouvir no viva-voz.', orb: 'PAUSADO', orbSub: 'VIVA-VOZ', hint: 'TOQUE PARA ATIVAR', wave: 'EM ESPERA' };
+      return { title: 'Viva-voz ativo', sub: 'Fale quando quiser — eu detecto quando você terminar. Toque no reator para pausar.', orb: 'VIVA-VOZ', orbSub: 'PODE FALAR', hint: 'PODE FALAR', wave: 'ESCUTANDO' };
+    }
+    return { title: 'Pronto para ouvir', sub: 'Toque no reator para falar e toque de novo para enviar — ou segure e solte.', orb: 'PRONTO', orbSub: 'TOQUE PARA FALAR', hint: 'TOQUE PARA FALAR', wave: 'EM ESPERA' };
+  }
+  function swapText(el, text) {
+    if (el.textContent === text) return;
+    el.textContent = text;
+    try {
+      el.classList.remove('swap'); void el.offsetWidth; el.classList.add('swap');
+      setTimeout(function () { el.classList.remove('swap'); }, 380);
+    } catch (e) {}
+  }
+  function refreshTexts() {
+    var c = copyForState();
+    swapText(titleEl, c.title);
+    subEl.textContent = c.sub;
+    orbStateEl.textContent = c.orb;
+    orbSubEl.textContent = c.orbSub;
+    hintEl.textContent = c.hint;
+    waveTagEl.textContent = c.wave;
+    var label = 'J.A.R.V.I.S. — ' + c.title + '. ' + c.hint.toLowerCase();
+    try { talkBtn.setAttribute('aria-label', label); } catch (e) {}
+    var seg = $('modeSeg');
+    seg.dataset.mode = mode;
+    $('modeTouch').classList.toggle('active', mode === 'touch');
+    $('modeHands').classList.toggle('active', mode === 'hands');
+    $('modeTouch').setAttribute('aria-selected', mode === 'touch' ? 'true' : 'false');
+    $('modeHands').setAttribute('aria-selected', mode === 'hands' ? 'true' : 'false');
+    $('hangBtn').disabled = (state === 'offline' && !wantConnected);
+  }
+  function setState(s, extra) {
+    state = s;
+    stateSince = performance.now();
+    body.dataset.state = s;
+    if (s === 'offline') setLink('', 'OFFLINE');
+    else if (s === 'connecting') setLink('warn', 'CONECTANDO');
+    else if (s === 'reconnecting') setLink('warn', 'RECONECTANDO');
+    else setLink('on', 'ONLINE');
+    refreshTexts();
+    if (extra) subEl.textContent = extra;
+  }
+  function setReply(text, thinking) {
+    text = text || '';
+    if (text !== lastReply) {
+      lastReply = text;
+      if (!text) { replyEl.textContent = ''; }
+      else {
+        replyEl.textContent = text;
+        try {
+          replyEl.classList.remove('swap'); void replyEl.offsetWidth; replyEl.classList.add('swap');
+          setTimeout(function () { replyEl.classList.remove('swap'); }, 320);
+        } catch (e) {}
+      }
+    }
+    replyEl.classList.toggle('thinking', !!thinking);
+    try { replyEl.scrollTop = replyEl.scrollHeight; } catch (e) {}
+  }
+  function setSaid(text) {
+    lastSaid = text || '';
+    saidEl.textContent = lastSaid;
+    $('saidRow').classList.toggle('hidden', !lastSaid);
+  }
+
+  /* ================= websocket ================= */
   function wsUrl() {
     var proto = (location.protocol === 'https:') ? 'wss://' : 'ws://';
     return proto + location.host + '/ws' + (K ? ('?k=' + encodeURIComponent(K)) : '');
   }
-
   async function connectUser() {
-    if (wantConnected && ws && ws.readyState <= 1) return;
-    wantConnected = true; reconnectAttempts = 0;
-    try { await ensureAudio(); } catch (e) { setState('offline', 'Áudio indisponível neste navegador.'); wantConnected = false; return; }
+    if (wantConnected) return;
+    wantConnected = true; reconnectAttempts = 0; handsPaused = false;
     setState('connecting');
+    ensureCtx();
     var ok = await ensureMic();
-    if (!ok) { wantConnected = false; return; }
+    if (!ok) { wantConnected = false; pendingAuto = false; setState('offline'); return; }
+    if (!wantConnected) return;
     openWS();
   }
-
   function openWS() {
+    if (!wantConnected) return;
     if (ws && ws.readyState <= 1) return;
     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
     closingByUs = false;
     var sock;
-    try { sock = new WebSocket(wsUrl()); } catch (e) { scheduleReconnect(); return; }
+    try { sock = new WebSocket(wsUrl()); }
+    catch (e) { scheduleReconnect(); return; }
     ws = sock;
     sock.binaryType = 'arraybuffer';
     lastPong = Date.now();
     sock.onopen = function () {
       if (ws !== sock) return;
       reconnectAttempts = 0; lastPong = Date.now();
-      nextPlay = 0; playChain = Promise.resolve();
+      suppressAudio = false; serverDone = false; turnActive = false;
+      if (!micLive()) { ensureMic().then(function (ok) { if (!ok && ws === sock) { try { sock.close(); } catch (e) {} } }); }
       keepAwake();
       setState('ready');
-      setReply('Pode falar, chefe. Estou ouvindo.', false);
+      if (!greeted) { greeted = true; setReply('Olá, chefe. Estou aqui — toque no reator e fale comigo.', false); }
+      else if (!turnSpeech) { setReply('Conexão restabelecida. Pode falar.', false); }
+      if (mode === 'hands') { handsPaused = false; vadAbove = 0; vadGraceUntil = performance.now() + 350; refreshTexts(); }
       try { sock.send(JSON.stringify({ type: 'ping' })); } catch (e) {}
+      if (pendingAuto) {
+        pendingAuto = false;
+        setTimeout(function () {
+          if (ws !== sock || state !== 'ready') return;
+          if (mode === 'touch') startRec({});
+        }, 280);
+      }
     };
     sock.onmessage = function (ev) {
       if (ws !== sock) return;
@@ -352,153 +660,298 @@
         var m; try { m = JSON.parse(ev.data); } catch (e) { return; }
         handleMsg(m);
       } else {
-        queueAudio(ev.data);
+        handleBinary(ev.data);
       }
     };
     sock.onclose = function () {
       if (ws !== sock) return;
       ws = null;
+      if (rec) { rec = false; recAuto = false; chunks = []; }
+      stopPlayback();
+      turnActive = false; serverDone = false; pendingAudioJobs = 0;
       if (closingByUs || !wantConnected) return;
       scheduleReconnect();
     };
-    sock.onerror = function () { /* onclose vem em seguida */ };
+    sock.onerror = function () {};
   }
-
+  function closeWS() {
+    closingByUs = true;
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    if (ws) { try { ws.onclose = null; ws.onmessage = null; ws.close(); } catch (e) {} ws = null; }
+  }
   function scheduleReconnect() {
     if (!wantConnected || reconnectTimer) return;
     reconnectAttempts++;
     setState('reconnecting');
-    var delay = Math.min(5000, 600 + reconnectAttempts * 500);
+    var delay = Math.min(4000, 450 + reconnectAttempts * 420);
     var n = reconnectAttempts;
-    if (n % 3 === 0) probeServer(n);
-    if (n >= 7) probeAuth(n);
-    reconnectTimer = setTimeout(function () { reconnectTimer = null; if (!wantConnected) return; openWS(); }, delay);
+    if (n % 3 === 0) probeServer();
+    if (n >= 6) probeAuth();
+    reconnectTimer = setTimeout(function () {
+      reconnectTimer = null;
+      if (!wantConnected) return;
+      if (ws && ws.readyState <= 1) return;
+      if (!micLive()) ensureMic().then(function () { openWS(); });
+      else openWS();
+    }, delay);
   }
-
-  function probeServer(n) {
+  function forceReconnect() {
+    if (!wantConnected) { pendingAuto = true; connectUser(); return; }
+    reconnectAttempts = 0;
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    if (ws) { try { ws.onclose = null; ws.close(); } catch (e) {} ws = null; }
+    if (!micLive()) { ensureMic().then(function () { openWS(); }); }
+    else openWS();
+  }
+  function probeServer() {
     fetch('/health', { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (j) {
-      if (j && j.standby) {
-        setState('reconnecting', 'Modo gamer ativo: pausei o Jarvis para liberar o PC pro jogo. Volto a conectar sozinho quando o jogo fechar.');
-      }
-    }).catch(function () {
-      if (reconnectAttempts > 0) setState('reconnecting', 'Sem resposta do PC agora. Verifique se ele está ligado e com internet — continuo tentando.');
-    });
+      if (j && j.standby) setState('reconnecting', 'Modo gamer ativo: pausei o Jarvis para liberar o PC pro jogo. Volto a conectar sozinho quando o jogo fechar.');
+    }).catch(function () {});
   }
-
-  function probeAuth(n) {
+  function probeAuth() {
     fetch('/', { cache: 'no-store' }).then(function (r) { return r.text(); }).then(function (t) {
-      if (t && t.indexOf('AUTENTICA') >= 0) { location.reload(); }
+      if (t && t.indexOf('AUTENTICAR') >= 0) location.reload();
     }).catch(function () {});
   }
 
-  function closeWS() {
-    closingByUs = true;
-    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
-    if (ws) { try { ws.onclose = null; ws.close(); } catch (e) {} ws = null; }
+  function keepAwake() {
+    try {
+      if (navigator.wakeLock && document.visibilityState === 'visible' && !window.__jarvisWake) {
+        navigator.wakeLock.request('screen').then(function (wl) {
+          window.__jarvisWake = wl;
+          try { wl.addEventListener('release', function () { window.__jarvisWake = null; }); } catch (e) {}
+        }).catch(function () {});
+      }
+    } catch (e) {}
   }
+  function releaseWake() { try { if (window.__jarvisWake) window.__jarvisWake.release(); } catch (e) {} window.__jarvisWake = null; }
 
+  /* ================= turno / audio remoto ================= */
+  function beginTurn() {
+    turnActive = true; serverDone = false; gotAudio = false; turnSpeech = '';
+    suppressAudio = false;
+    if (suppressTimer) { clearTimeout(suppressTimer); suppressTimer = null; }
+    lastAudioActivity = performance.now();
+    setState('waiting');
+    setReply('Processando...', true);
+  }
+  function finishTurn() {
+    turnActive = false; serverDone = false; gotAudio = false;
+    if (state === 'waiting' || state === 'speaking') {
+      setState('ready');
+      preRoll = [];
+      if (replyEl.classList.contains('thinking')) setReply('Pronto. Pode falar de novo.', false);
+      if (mode === 'hands') { vadGraceUntil = performance.now() + 800; vadAbove = 0; vadRms = 0; }
+    }
+  }
+  function abortTurn(msg, pauseHands) {
+    stopPlayback();
+    turnActive = false; serverDone = false; gotAudio = false; pendingAudioJobs = 0;
+    suppressAudio = true;
+    if (suppressTimer) clearTimeout(suppressTimer);
+    suppressTimer = setTimeout(function () { suppressAudio = false; suppressTimer = null; }, 5000);
+    if (mode === 'hands' && pauseHands) handsPaused = true;
+    if (msg) setReply(msg, false);
+    if (state === 'waiting' || state === 'speaking') setState('ready');
+    if (mode === 'hands') { vadAbove = 0; vadRms = 0; vadGraceUntil = performance.now() + 600; }
+  }
+  function stopPlayback() {
+    playGen++;
+    liveSources.forEach(function (src) { try { src.onended = null; src.stop(); } catch (e) {} });
+    liveSources.clear();
+    activeSources = 0; pendingAudioJobs = 0; nextPlay = 0; playChain = Promise.resolve(); playLevel = 0;
+    lastAudioActivity = performance.now();
+  }
+  function handleBinary(buf) {
+    if (suppressAudio) return;
+    if (!turnActive) {
+      // audio chegou sem turno ativo (ex.: done adiantado de versao antiga): aceita e toca mesmo assim
+      if (state !== 'ready' && state !== 'waiting' && state !== 'speaking') return;
+      turnActive = true; serverDone = false; gotAudio = false;
+    }
+    gotAudio = true;
+    if (state === 'waiting' || state === 'ready' || state === 'recording') setState('speaking');
+    lastAudioActivity = performance.now();
+    var gen = playGen;
+    pendingAudioJobs++;
+    playChain = playChain.then(function () {
+      if (gen !== playGen) return null;
+      return decodeAndPlay(buf);
+    }).catch(function (e) { try { console.warn('audio', e); } catch (_) {} }).then(function () {
+      if (gen === playGen) { pendingAudioJobs = Math.max(0, pendingAudioJobs - 1); lastAudioActivity = performance.now(); }
+      maybeCompleteTurn();
+    });
+  }
+  function decodeAndPlay(buf) {
+    return new Promise(function (resolve) {
+      var settled = false;
+      function done() { if (!settled) { settled = true; resolve(); } }
+      if (!ctx) { done(); return; }
+      try {
+        ensureSpeakAnalyser();
+        var handled = ctx.decodeAudioData(buf.slice(0), function (ab) {
+          try {
+            var src = ctx.createBufferSource(); src.buffer = ab;
+            var dest = speakAnalyser || ctx.destination;
+            src.connect(dest);
+            var when = Math.max(ctx.currentTime + 0.03, nextPlay);
+            nextPlay = when + ab.duration;
+            activeSources++; liveSources.add(src);
+            src.onended = function () {
+              liveSources.delete(src); activeSources = Math.max(0, activeSources - 1);
+              lastAudioActivity = performance.now();
+              maybeCompleteTurn();
+            };
+            src.start(when);
+          } catch (e) { try { console.warn('play', e); } catch (_) {} }
+          done();
+        }, function (err) { try { console.warn('decode', err); } catch (_) {} done(); });
+        if (handled && handled.catch) handled.catch(function () { done(); });
+      } catch (e) { done(); }
+      setTimeout(done, 12000);
+    });
+  }
+  function maybeCompleteTurn() {
+    if (!turnActive || !serverDone) return;
+    if (pendingAudioJobs > 0 || liveSources.size > 0 || activeSources > 0) return;
+    if (state === 'waiting' || state === 'speaking') finishTurn();
+  }
   function handleMsg(m) {
     if (!m || !m.type) return;
-    if (m.type === 'pong') { lastPong = Date.now(); return; }
+    lastPong = Date.now();
+    if (m.type === 'pong') return;
     if (m.type === 'status') {
-      if (state !== 'speaking') setReply(m.text || '...', true);
+      if (state === 'waiting') { setReply(m.text || 'Processando...', true); }
       return;
     }
-    if (m.type === 'you_said') { setSaid(m.text || ''); blip(980); return; }
+    if (m.type === 'you_said') {
+      turnSpeech = '';
+      setSaid(m.text || '');
+      blip(1040, 0.035);
+      return;
+    }
+    if (m.type === 'say') {
+      if (m.text) {
+        turnSpeech = turnSpeech ? (turnSpeech + ' ' + m.text) : String(m.text);
+        setReply(turnSpeech, false);
+      }
+      return;
+    }
     if (m.type === 'error') {
-      setReply(m.text || 'Tive um problema aqui.', false);
-      if (state === 'waiting' || state === 'speaking') setState('ready');
+      setReply(m.text || 'Não entendi. Tente de novo.', false);
+      if ((state === 'waiting' || state === 'speaking') && liveSources.size === 0 && pendingAudioJobs === 0) {
+        serverDone = true; maybeCompleteTurn();
+      }
       return;
     }
     if (m.type === 'done') {
-      if (state !== 'speaking') setState('ready');
+      serverDone = true;
+      if (suppressTimer) { clearTimeout(suppressTimer); suppressTimer = null; }
+      suppressAudio = false;
+      maybeCompleteTurn();
+      if (!turnActive && state === 'waiting') setState('ready');
       return;
     }
   }
-
-  function queueAudio(buf) {
-    // novo trecho de resposta vindo do Jarvis: se nao estavamos falando, zera a agenda de audio
-    if (state !== 'speaking') nextPlay = 0;
-    setState('speaking');
-    setReply('', false);
-    playChain = playChain.then(function () { return decodeAndPlay(buf); }).catch(function (e) { console.warn('audio', e); setState('ready'); });
+  function sendCancel() {
+    if (ws && ws.readyState === 1) { try { ws.send(JSON.stringify({ type: 'cancel' })); } catch (e) {} }
   }
 
-  function decodeAndPlay(buf) {
-    return new Promise(function (resolve) {
-      if (!ctx) { resolve(); return; }
-      ctx.decodeAudioData(buf.slice(0), function (ab) {
-        try {
-          var src = ctx.createBufferSource(); src.buffer = ab; src.connect(ctx.destination);
-          var when = Math.max(ctx.currentTime + 0.05, nextPlay);
-          nextPlay = when + ab.duration;
-          src.onended = function () {
-            if (ctx.currentTime >= nextPlay - 0.08 && state === 'speaking') { setState('ready'); }
-            resolve();
-          };
-          src.start(when);
-        } catch (e) { resolve(); }
-      }, function (err) {
-        console.warn('decode', err);
-        if (state === 'speaking') setState('ready');
-        resolve();
-      });
-    });
+  /* ================= gravacao (toque / segurar) ================= */
+  function newRipple() {
+    var now = performance.now();
+    if (now - rippleAt < 180) return;
+    rippleAt = now;
+    try {
+      var r = document.createElement('span');
+      r.className = 'ripple';
+      $('reactorWrap').appendChild(r);
+      setTimeout(function () { try { r.remove(); } catch (e) {} }, 760);
+    } catch (e) {}
   }
-
-  /* ---------- gravacao (segurar para falar) ---------- */
-  function canRecord() { return state === 'ready' && ws && ws.readyState === 1; }
-
-  var releaseTimer = null;
-  function startRec(e) {
-    if (e && e.preventDefault) e.preventDefault();
-    if (!wantConnected) { connectUser(); return; }
-    if (!canRecord()) return;
-    if (releaseTimer) { clearTimeout(releaseTimer); releaseTimer = null; }
-    chunks = []; rec = true;
-    setReply('Ouvindo você...', true);
-    setState('recording');
-    try { talkBtn.setPointerCapture && e && e.pointerId !== undefined && talkBtn.setPointerCapture(e.pointerId); } catch (err) {}
-  }
-
-  function releaseRec(e) {
-    // espera um tiquinho antes de parar: garante que o ultimo buffer de audio (fim da frase) seja capturado
-    if (!rec || releaseTimer) return;
-    if (e && e.preventDefault) e.preventDefault();
-    releaseTimer = setTimeout(function () { releaseTimer = null; stopRec(e); }, 130);
-  }
-
-  function stopRec(e) {
-    if (e && e.preventDefault) e.preventDefault();
-    if (!rec) return;
-    rec = false;
-    var total = chunks.reduce(function (a, c) { return a + c.length; }, 0);
-    var merged = new Float32Array(total), off = 0;
-    for (var i = 0; i < chunks.length; i++) { merged.set(chunks[i], off); off += chunks[i].length; }
+  async function startRec(opts) {
+    opts = opts || {};
+    if (rec) return false;
+    if (!wantConnected || !ws || ws.readyState !== 1) return false;
+    if (!micLive()) {
+      var ok = await ensureMic();
+      if (!ok) return false;
+    }
+    if (rec || state !== 'ready') return false;
+    if (ensureCtx() && ctx.state === 'suspended') { try { ctx.resume(); } catch (e) {} }
     chunks = [];
-    if (total / inRate < 0.45) { setState('ready'); setReply('Muito curto. Segure o botão e fale.', false); return; }
+    if (opts.auto && preRoll.length) {
+      for (var i = 0; i < preRoll.length; i++) chunks.push(preRoll[i].slice(0));
+    }
+    preRoll = [];
+    rec = true; recAuto = !!opts.auto; recStart = performance.now();
+    vadAbove = 0; vadLastVoice = recStart; vadRms = 0; vadGraceUntil = 0;
+    replyBeforeRec = lastReply;
+    turnSpeech = ''; setSaid('');
+    setState('recording');
+    setReply('Ouvindo você...', true);
+    newRipple();
+    blip(1280, 0.03);
+    try { if (navigator.vibrate) navigator.vibrate(12); } catch (e) {}
+    return true;
+  }
+  function discardRec(msg) {
+    rec = false; recAuto = false; chunks = []; vadAbove = 0;
+    if (state === 'recording') setState('ready');
+    if (msg) setReply(msg, false);
+    else if (lastReply === 'Ouvindo você...') setReply(replyBeforeRec || 'Pronto. Pode falar de novo.', false);
+    if (mode === 'hands') { vadGraceUntil = performance.now() + 450; }
+  }
+  function stopAndSend() {
+    if (!rec) return;
+    rec = false; recAuto = false;
+    var now = performance.now();
+    var dur = (now - recStart) / 1000;
+    var parts = chunks; chunks = [];
+    var total = 0, i;
+    for (i = 0; i < parts.length; i++) total += parts[i].length;
+    if (dur < 0.45 || total / (inRate || 48000) < 0.45) {
+      if (state === 'recording') setState('ready');
+      setReply('Muito curto. Toque no reator e fale um pouco mais.', false);
+      if (mode === 'hands') vadGraceUntil = performance.now() + 400;
+      return;
+    }
+    var merged = new Float32Array(total), off = 0;
+    for (i = 0; i < parts.length; i++) { merged.set(parts[i], off); off += parts[i].length; }
     var peak = 0;
-    for (var k = 0; k < merged.length; k++) { var av = Math.abs(merged[k]); if (av > peak) peak = av; }
-    if (peak < 0.006) { setState('ready'); setReply('Não ouvi sua voz. Segure o botão perto da boca e fale mais alto.', false); return; }
-    // normaliza so quando a voz veio bem baixa (sem estourar o ruido de fundo)
+    for (i = 0; i < merged.length; i += 2) { var a = Math.abs(merged[i]); if (a > peak) peak = a; }
+    if (peak < 0.004) {
+      if (state === 'recording') setState('ready');
+      setReply('Não ouvi sua voz. Fale um pouco mais alto e tente de novo.', false);
+      if (mode === 'hands') vadGraceUntil = performance.now() + 400;
+      return;
+    }
     if (peak > 0.01 && peak < 0.3) {
       var gain = Math.min(6, 0.45 / peak);
-      for (var k2 = 0; k2 < merged.length; k2++) merged[k2] *= gain;
+      for (i = 0; i < merged.length; i++) merged[i] *= gain;
     }
-    setState('waiting');
-    setReply('Pensando...', true);
-    resampleTo16k(merged, inRate).then(sendRecording).catch(function () { sendRecording(downsample(merged, inRate, 16000)); });
+    beginTurn();
+    resampleTo16k(merged, inRate || 48000).then(sendPcm16).catch(function () {
+      sendPcm16(downsample(merged, inRate || 48000, 16000));
+    });
   }
-
-  function sendRecording(ds) {
-    var i16 = new Int16Array(ds.length);
-    for (var j = 0; j < ds.length; j++) { var s = Math.max(-1, Math.min(1, ds[j])); i16[j] = s < 0 ? s * 0x8000 : s * 0x7FFF; }
+  function sendPcm16(ds) {
+    var i16 = new Int16Array(ds.length), j;
+    for (j = 0; j < ds.length; j++) { var s = Math.max(-1, Math.min(1, ds[j])); i16[j] = s < 0 ? s * 0x8000 : s * 0x7FFF; }
     var b64 = i16ToBase64(i16);
-    if (!ws || ws.readyState !== 1) { setState('reconnecting'); scheduleReconnect(); return; }
-    try { ws.send(JSON.stringify({ type: 'audio', rate: 16000, data: b64 })); } catch (err) { setState('reconnecting'); scheduleReconnect(); }
+    if (!ws || ws.readyState !== 1) {
+      abortTurn('A conexão caiu antes do envio. Reconectando — toque para falar de novo.');
+      scheduleReconnect();
+      return;
+    }
+    try {
+      ws.send(JSON.stringify({ type: 'audio', rate: 16000, data: b64 }));
+      lastAudioActivity = performance.now();
+    } catch (e) {
+      abortTurn('Não consegui enviar o áudio. Toque para tentar de novo.');
+      scheduleReconnect();
+    }
   }
-
-  // reamostragem de qualidade (sinc) para 16 kHz via OfflineAudioContext; cai no downsample simples se falhar
   function resampleTo16k(buf, inR) {
     return new Promise(function (resolve, reject) {
       try {
@@ -512,11 +965,10 @@
         var src = oac.createBufferSource(); src.buffer = b; src.connect(oac.destination); src.start(0);
         oac.oncomplete = function (ev) { resolve(ev.renderedBuffer.getChannelData(0)); };
         oac.startRendering();
-        setTimeout(function () { reject(new Error('timeout resample')); }, 1500);
+        setTimeout(function () { reject(new Error('timeout resample')); }, 1800);
       } catch (e) { reject(e); }
     });
   }
-
   function downsample(buf, inR, outR) {
     var ratio = inR / outR, n = Math.floor(buf.length / ratio), out = new Float32Array(n);
     for (var i = 0; i < n; i++) {
@@ -532,80 +984,313 @@
     return btoa(bin);
   }
 
-  /* ---------- desconectar manualmente ---------- */
-  function hangUp() {
-    wantConnected = false; rec = false; chunks = [];
-    closeWS(); stopMic(); releaseWake();
-    nextPlay = 0; playChain = Promise.resolve();
-    setSaid(''); setReply('Desconectado. Toque em conectar quando quiser chamar o Jarvis.', false);
-    setState('offline');
-    setLinkChip('', 'Offline');
+  /* ================= viva-voz (VAD simples) ================= */
+  function vadTick() {
+    if (mode !== 'hands' || !wantConnected) return;
+    var now = performance.now();
+    if (now < vadGraceUntil) return;
+    var thr = Math.max(0.012, noiseFloor * 3.2 + 0.005);
+    if (state === 'ready' && !handsPaused) {
+      if (vadRms > thr) {
+        vadAbove++;
+        if (vadAbove >= 2) { vadAbove = 0; startRec({ auto: true }); }
+      } else {
+        vadAbove = Math.max(0, vadAbove - 1);
+        noiseFloor = noiseFloor * 0.97 + vadRms * 0.03;
+      }
+    } else if (state === 'recording' && recAuto) {
+      var thr2 = Math.max(0.010, noiseFloor * 2.6 + 0.004);
+      if (vadRms > thr2) {
+        vadLastVoice = now;
+        if (vadRms < noiseFloor * 2.2) noiseFloor = noiseFloor * 0.995 + vadRms * 0.005;
+      } else if (now - vadLastVoice > 760 && now - recStart > 650) {
+        stopAndSend();
+      }
+    } else if (state !== 'recording') {
+      vadAbove = 0;
+    }
   }
 
-  /* ---------- eventos ---------- */
-  talkBtn.addEventListener('pointerdown', function (e) {
-    if (state === 'offline') { e.preventDefault(); connectUser(); return; }
-    if (state === 'reconnecting') { e.preventDefault(); reconnectAttempts = 0; scheduleReconnect(); return; }
-    if (state === 'ready') startRec(e);
+  /* ================= interacao ================= */
+  function doActionDown() {
+    ensureCtx();
+    if (state === 'offline') { pendingAuto = true; connectUser(); return; }
+    if (state === 'connecting' || state === 'reconnecting') { pendingAuto = (state === 'reconnecting' && pendingAuto); forceReconnect(); return; }
+    if (state === 'ready') {
+      if (mode === 'hands') {
+        handsPaused = !handsPaused; vadAbove = 0; vadRms = 0; vadGraceUntil = performance.now() + 120;
+        refreshTexts(); blip(handsPaused ? 620 : 1240, 0.03);
+      }
+      return;
+    }
+    if (state === 'recording') { stopAndSend(); return; }
+    if (state === 'waiting') {
+      abortTurn('Cancelado. Pode falar de novo.', false);
+      sendCancel();
+      blip(520, 0.035);
+      return;
+    }
+    if (state === 'speaking') {
+      abortTurn('Interrompido. Pode falar de novo.', true);
+      sendCancel();
+      blip(520, 0.035);
+      return;
+    }
+  }
+  function onPointerDown(e) {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    try { e.preventDefault(); } catch (_) {}
+    ensureCtx();
+    if (press) return;
+    press = { id: e.pointerId, t: performance.now(), role: null };
+    try { talkBtn.setPointerCapture(e.pointerId); } catch (_) {}
+    talkBtn.classList.add('pressed');
+    if (state === 'ready' && mode === 'touch') {
+      press.role = 'recStart';
+      startRec({}); // toque: comeca a ouvir; toque de novo envia (ou segure e solte)
+      return;
+    }
+    if (state === 'recording' && mode === 'touch') { press.role = 'recStop'; return; }
+    if (state === 'recording' && mode === 'hands') { press.role = 'recStop'; return; }
+    press.role = 'action';
+    doActionDown();
+  }
+  function finishPointer(p, cancelled) {
+    var now = performance.now();
+    if (!p) return;
+    if (p.role === 'recStart') {
+      if (cancelled) {
+        if ((now - recStart) < 500) discardRec('');
+        else stopAndSend();
+      } else if ((now - p.t) >= 420) {
+        stopAndSend(); // segurou e soltou
+      }
+      return;
+    }
+    if (p.role === 'recStop') {
+      if (rec) {
+        if (cancelled && (now - recStart) < 500) discardRec('');
+        else stopAndSend();
+      }
+    }
+  }
+  function onPointerUp(e) {
+    if (!press) return;
+    if (e && e.pointerId !== undefined && press.id !== e.pointerId) return;
+    var p = press; press = null;
+    talkBtn.classList.remove('pressed');
+    finishPointer(p, false);
+  }
+  function onPointerCancel(e) {
+    if (!press) return;
+    if (e && e.pointerId !== undefined && press.id !== e.pointerId) return;
+    var p = press; press = null;
+    talkBtn.classList.remove('pressed');
+    finishPointer(p, true);
+  }
+  talkBtn.addEventListener('pointerdown', onPointerDown);
+  window.addEventListener('pointerup', onPointerUp);
+  window.addEventListener('pointercancel', onPointerCancel);
+  talkBtn.addEventListener('lostpointercapture', function (e) {
+    if (press && press.id === e.pointerId && press.role !== 'recStart' && press.role !== 'recStop') { press = null; talkBtn.classList.remove('pressed'); }
   });
-  talkBtn.addEventListener('pointerup', function (e) { if (rec) releaseRec(e); });
-  talkBtn.addEventListener('pointercancel', function (e) { if (rec) releaseRec(e); });
-  talkBtn.addEventListener('lostpointercapture', function (e) { if (rec) releaseRec(e); });
   talkBtn.addEventListener('contextmenu', function (e) { e.preventDefault(); });
-  hangBtn.addEventListener('click', hangUp);
-  window.addEventListener('beforeunload', function () { closingByUs = true; if (ws) { try { ws.close(); } catch (e) {} } });
 
-  /* ping/heartbeat: mantem a conexao viva e reabre sozinha se cair */
-  setInterval(function () {
+  talkBtn.addEventListener('keydown', function (e) {
+    if (e.key !== ' ' && e.key !== 'Enter') return;
+    e.preventDefault();
+    if (kb || e.repeat) return;
+    ensureCtx();
+    kb = { t: performance.now(), role: null };
+    if (state === 'ready' && mode === 'touch') { kb.role = 'recStart'; startRec({}); return; }
+    if (state === 'recording') { kb.role = 'recStop'; return; }
+    kb.role = 'action';
+    doActionDown();
+  });
+  talkBtn.addEventListener('keyup', function (e) {
+    if (e.key !== ' ' && e.key !== 'Enter') return;
+    e.preventDefault();
+    if (!kb) return;
+    var p = kb; kb = null;
+    finishPointer(p, false);
+  });
+
+  $('hangBtn').addEventListener('click', function () {
+    wantConnected = false; connecting = false; pendingAuto = false;
+    rec = false; recAuto = false; chunks = []; press = null;
+    turnActive = false; serverDone = false;
+    closeWS(); stopPlayback(); releaseMic(); releaseWake(); clearTimeout(suppressTimer); suppressTimer = null; suppressAudio = false;
+    handsPaused = false;
+    setSaid('');
+    setReply('Desconectado. Toque no reator J.A.R.V.I.S. quando quiser chamar de novo.', false);
+    setState('offline');
+  });
+  $('clearBtn').addEventListener('click', function () {
+    setSaid(''); turnSpeech = '';
+    lastReply = '__clear__';
+    setReply(state === 'offline' ? 'Olá, chefe. Toque no reator e fale comigo.' : 'Conversa limpa. Pode falar.', false);
+  });
+  function setMode(next) {
+    if (next !== 'hands' && next !== 'touch') return;
+    if (mode === next) return;
+    if (rec) { discardRec(''); }
+    mode = next;
+    try { localStorage.setItem('jarvis_phone_mode', mode); } catch (e) {}
+    handsPaused = false; vadAbove = 0; vadRms = 0; vadGraceUntil = performance.now() + 300;
+    if (mode === 'hands') { ensureCtx(); ensureMic(); }
+    refreshTexts();
+    blip(mode === 'hands' ? 1180 : 880, 0.03);
+  }
+  $('modeTouch').addEventListener('click', function () { setMode('touch'); });
+  $('modeHands').addEventListener('click', function () { setMode('hands'); });
+
+  /* ================= relogio / watchdog / heartbeat ================= */
+  var WD = ['DOM', 'SEG', 'TER', 'QUA', 'QUI', 'SEX', 'SAB'];
+  var MO = ['JAN', 'FEV', 'MAR', 'ABR', 'MAI', 'JUN', 'JUL', 'AGO', 'SET', 'OUT', 'NOV', 'DEZ'];
+  function pad(n) { return (n < 10 ? '0' : '') + n; }
+  function updateClock() {
+    var d = new Date();
+    $('clockHM').textContent = pad(d.getHours()) + ':' + pad(d.getMinutes());
+    $('clockSec').textContent = ':' + pad(d.getSeconds());
+    $('clockDate').textContent = WD[d.getDay()] + ' · ' + pad(d.getDate()) + ' ' + MO[d.getMonth()] + ' ' + d.getFullYear();
+  }
+  function watchdog() {
+    var now = performance.now();
+    if (state === 'recording') {
+      var sec = Math.max(0, (now - recStart) / 1000);
+      var mm = Math.floor(sec / 60), ss = Math.floor(sec % 60);
+      orbStateEl.textContent = 'OUVINDO ' + mm + ':' + pad(ss);
+      if (sec >= 26) stopAndSend();
+    } else if (state === 'waiting' && now - stateSince > 150000) {
+      sendCancel();
+      abortTurn('Demorou demais para responder. Toque no reator para tentar de novo.', false);
+    } else if (state === 'speaking' && liveSources.size === 0 && pendingAudioJobs === 0 && now - lastAudioActivity > 20000) {
+      finishTurn();
+    }
+  }
+  function heartbeat() {
     if (ws && ws.readyState === 1) {
       try { ws.send(JSON.stringify({ type: 'ping' })); } catch (e) {}
       if (Date.now() - lastPong > 45000) { try { ws.close(); } catch (e) {} }
     } else if (wantConnected && !reconnectTimer && state !== 'connecting') {
-      scheduleReconnect();
+      if (!micLive()) ensureMic().then(function () { openWS(); });
+      else scheduleReconnect();
     }
-  }, 8000);
-
+  }
   document.addEventListener('visibilitychange', function () {
     if (document.visibilityState === 'visible' && wantConnected) {
       keepAwake();
+      ensureCtx();
       if (!ws || ws.readyState > 1) { if (!reconnectTimer) scheduleReconnect(); }
-      try { if (ctx && ctx.state === 'suspended') ctx.resume(); } catch (e) {}
+      else { lastPong = Date.now(); try { ws.send(JSON.stringify({ type: 'ping' })); } catch (e) {} }
     }
   });
   window.addEventListener('online', function () { if (wantConnected && (!ws || ws.readyState > 1)) scheduleReconnect(); });
   window.addEventListener('pagehide', function () { releaseWake(); });
+  window.addEventListener('beforeunload', function () { closingByUs = true; if (ws) { try { ws.close(); } catch (e) {} } });
 
-  /* ---------- onda ---------- */
+  /* ================= visual: ticks, onda, nivel ================= */
+  function buildTicks() {
+    var g = $('ticks');
+    if (!g) return;
+    var NS = 'http://www.w3.org/2000/svg';
+    for (var i = 0; i < 72; i++) {
+      var ang = (i * 5) * Math.PI / 180;
+      var major = (i % 6 === 0);
+      var r1 = 124, r2 = major ? 134 : 130;
+      var ln = document.createElementNS(NS, 'line');
+      ln.setAttribute('x1', (160 + Math.sin(ang) * r1).toFixed(2));
+      ln.setAttribute('y1', (160 - Math.cos(ang) * r1).toFixed(2));
+      ln.setAttribute('x2', (160 + Math.sin(ang) * r2).toFixed(2));
+      ln.setAttribute('y2', (160 - Math.cos(ang) * r2).toFixed(2));
+      if (major) ln.setAttribute('class', 'major');
+      g.appendChild(ln);
+    }
+  }
   var waveCv = $('wave'), wctx = waveCv ? waveCv.getContext('2d') : null;
+  var lastVl = -1;
+  function rgba(hexRgb, a) { return 'rgba(' + hexRgb + ',' + a + ')'; }
   function drawWave(ts) {
+    var t = ts / 1000;
+    // nivel de audio real (microfone / fala do Jarvis)
+    if (state === 'speaking' && speakAnalyser && speakBuf) {
+      try {
+        speakAnalyser.getFloatTimeDomainData(speakBuf);
+        var sum = 0, i;
+        for (i = 0; i < speakBuf.length; i += 2) sum += speakBuf[i] * speakBuf[i];
+        var r = Math.sqrt(sum / (speakBuf.length / 2));
+        playLevel = playLevel * 0.6 + Math.min(1, r * 4.5) * 0.4;
+      } catch (e) { playLevel *= 0.9; }
+    } else { playLevel *= 0.9; }
+    micLevel *= 0.94;
+    var lvl = 0.12;
+    if (state === 'recording') lvl = Math.max(0.18, micLevel);
+    else if (state === 'speaking') lvl = Math.max(0.25, playLevel);
+    else if (state === 'waiting' || state === 'connecting' || state === 'reconnecting') lvl = 0.38 + 0.12 * Math.sin(t * 4.2);
+    var q = Math.round(lvl * 40) / 40;
+    if (q !== lastVl) { lastVl = q; talkBtn.style.setProperty('--lvl', q.toFixed(2)); }
+
     if (wctx) {
-      var w = waveCv.width, h = waveCv.height, t = ts / 1000.0;
+      var w = waveCv.width, h = waveCv.height, i2;
       wctx.clearRect(0, 0, w, h);
-      var bars = 42, gap = 5, bw = (w - (bars - 1) * gap) / bars;
-      var energy = 0.3, speed = 1.6;
-      if (state === 'speaking') { energy = 1.0; speed = 5.0; }
-      else if (state === 'recording') { energy = 0.95; speed = 6.2; }
-      else if (state === 'waiting' || state === 'connecting' || state === 'reconnecting') { energy = 0.5; speed = 3.4; }
-      for (var i = 0; i < bars; i++) {
-        var x = i * (bw + gap);
-        var env = Math.sin((i / (bars - 1)) * Math.PI);
-        var ph = i * 0.53;
-        var v = 0.25 + 0.75 * Math.abs(Math.sin(t * speed + ph) * 0.55 + Math.sin(t * (speed * 0.57) + ph * 1.7) * 0.3 + Math.sin(t * (speed * 1.9) + ph * 0.7) * 0.15);
-        var bh = Math.max(4, env * h * 0.8 * energy * v + 4);
-        var y = (h - bh) / 2;
+      var cs = getComputedStyle(body);
+      var acc = (cs.getPropertyValue('--acc-rgb') || '87,217,255').trim();
+      var bars = 52, gap = 3.2, bw = (w - (bars - 1) * gap) / bars;
+      var energy = 0.22, speed = 1.25;
+      if (state === 'speaking') { energy = Math.max(0.3, playLevel); speed = 3.6; }
+      else if (state === 'recording') { energy = Math.max(0.35, micLevel); speed = 4.4; }
+      else if (state === 'waiting' || state === 'connecting' || state === 'reconnecting') { energy = 0.45; speed = 2.9; }
+      // linha central
+      wctx.fillStyle = rgba(acc, 0.20);
+      wctx.fillRect(0, h / 2 - 0.5, w, 1);
+      for (i2 = 0; i2 < bars; i2++) {
+        var env = Math.pow(Math.sin((i2 / (bars - 1)) * Math.PI), 0.7);
+        var ph = i2 * 0.47;
+        var osc = 0.5 + 0.5 * Math.sin(t * speed + ph) * Math.cos(t * speed * 0.41 + ph * 1.7);
+        var osc2 = 0.5 + 0.5 * Math.sin(t * speed * 1.9 + ph * 0.6);
+        var v = 0.35 + 0.65 * Math.abs(osc * 0.65 + osc2 * 0.35);
+        var bh = Math.max(3, env * (h - 10) * energy * v + 2);
+        var x = i2 * (bw + gap), y = (h - bh) / 2;
         var g = wctx.createLinearGradient(0, y, 0, y + bh);
-        if (state === 'recording') { g.addColorStop(0, 'rgba(255,205,214,.95)'); g.addColorStop(1, 'rgba(255,93,115,.55)'); }
-        else { g.addColorStop(0, 'rgba(175,240,255,.95)'); g.addColorStop(1, 'rgba(60,150,255,.45)'); }
+        g.addColorStop(0, rgba(acc, 0.95));
+        g.addColorStop(1, rgba(acc, 0.35));
         wctx.fillStyle = g;
-        wctx.fillRect(x, y, bw, bh);
+        if (wctx.roundRect) { wctx.beginPath(); wctx.roundRect(x, y, bw, bh, Math.min(2.5, bw / 2)); wctx.fill(); }
+        else wctx.fillRect(x, y, bw, bh);
       }
     }
     requestAnimationFrame(drawWave);
   }
-  if (waveCv) requestAnimationFrame(drawWave);
 
+  /* ================= inicializacao ================= */
+  function initAudioExtras() {
+    try {
+      if (ensureCtx()) { ensureSpeakAnalyser(); speakBuf = new Float32Array(speakAnalyser ? speakAnalyser.fftSize : 256); }
+    } catch (e) {}
+  }
+  document.addEventListener('pointerdown', function () { ensureCtx(); initAudioExtras(); }, { passive: true, capture: true });
+
+  buildTicks();
+  // modo salvo
+  var seg = $('modeSeg'); seg.dataset.mode = mode;
+  $('modeTouch').classList.toggle('active', mode === 'touch');
+  $('modeHands').classList.toggle('active', mode === 'hands');
+  if (mode !== 'touch') { $('modeTouch').setAttribute('aria-selected', 'false'); $('modeHands').setAttribute('aria-selected', 'true'); }
   setState('offline');
-  updateClock(); setInterval(updateClock, 20000);
+  updateClock();
+  setInterval(updateClock, 1000);
+  setInterval(watchdog, 250);
+  setInterval(vadTick, 45);
+  setInterval(heartbeat, 8000);
+  requestAnimationFrame(drawWave);
+
+  // exposto apenas para testes/demonstracoes (nao altera o fluxo normal)
+  window.JarvisUI = {
+    getState: function () { return { state: state, mode: mode, handsPaused: handsPaused, ws: !!(ws && ws.readyState === 1), turnActive: turnActive, serverDone: serverDone, reply: lastReply }; },
+    setMode: setMode,
+    forceDone: function () { handleMsg({ type: 'done' }); },
+    debugSpeak: function (text) { handleMsg({ type: 'say', text: text }); }
+  };
 })();
 </script>
 </body>

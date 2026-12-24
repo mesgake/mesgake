@@ -312,16 +312,18 @@ class PhoneServer:
         self.ready = threading.Event()
         self.transcribe_cb = None
         self.command_cb = None
+        self.cancel_cb = None
         self.on_call_start = None
         self.on_call_end = None
         self._audio_seq = 0
+        self._audio_busy = 0
         self._closed = threading.Event()
         self.public_url = ""
         self._login_fail = {}
 
     # ------------------------------------------------------------ ciclo de vida
     def start(self, port=8765, cloudflare=True, transcribe_cb=None, command_cb=None,
-              on_call_start=None, on_call_end=None):
+              on_call_start=None, on_call_end=None, cancel_cb=None):
         os.makedirs(TMP, exist_ok=True)
         for p in (URL_FILE, LOCAL_URL_FILE):
             try:
@@ -333,6 +335,7 @@ class PhoneServer:
         self.token = _read_token()
         self.transcribe_cb = transcribe_cb
         self.command_cb = command_cb
+        self.cancel_cb = cancel_cb
         self.on_call_start = on_call_start
         self.on_call_end = on_call_end
         threading.Thread(target=self._run_loop, daemon=True, name="phone-server").start()
@@ -518,6 +521,8 @@ class PhoneServer:
                         asyncio.create_task(self._handle_audio(cid, str(data.get("data") or "")))
                     elif data.get("type") == "ping":
                         self._send_json(cid, {"type": "pong"})
+                    elif data.get("type") == "cancel":
+                        asyncio.create_task(self._handle_cancel(cid))
                 elif msg.type == WSMsgType.ERROR:
                     break
         except Exception as e:
@@ -587,6 +592,7 @@ class PhoneServer:
             if not text:
                 self._send_json(cid, {"type": "status", "text": "Não entendi."})
                 self._send_json(cid, {"type": "error", "text": "Não entendi. Segure o botão e fale de novo."})
+                self._send_json(cid, {"type": "done"})
                 return
             _log("telefone disse: %s" % text[:180])
             self._send_json(cid, {"type": "you_said", "text": text})
@@ -600,10 +606,24 @@ class PhoneServer:
                 _log("comando telefone falhou: %s" % e)
                 self._send_json(cid, {"type": "error", "text": "Tive um erro ao executar isso."})
                 return
-            # se nada foi falado e nao ha tarefa assincrona pendente, destrava o botao do celular
-            if self._audio_seq == seq0 and result != "pending":
-                self._send_json(cid, {"type": "status", "text": "Feito. Pode falar de novo."})
-                self._send_json(cid, {"type": "done"})
+            # se nada foi falado, o watcher do Jarvis manda 'done' (aguarda tarefa + fala + audio);
+            # nao manda done antecipado aqui para nao destravar o botao antes do audio chegar.
+
+    async def _handle_cancel(self, cid):
+        """Botao do celular durante 'pensando/falando': pede ao Jarvis para cancelar a tarefa."""
+        _log("telefone: pedido de cancelar/interromper")
+        seq0 = self._audio_seq
+        self._send_json(cid, {"type": "status", "text": "Cancelando..."})
+        try:
+            if self.cancel_cb is not None:
+                await asyncio.to_thread(self.cancel_cb)
+            elif self.command_cb is not None:
+                await asyncio.to_thread(self.command_cb, "cancelar")
+        except Exception as e:
+            _log("cancelamento telefone falhou: %s" % e)
+        if self._audio_seq == seq0:
+            self._send_json(cid, {"type": "status", "text": "Cancelado. Pode falar de novo."})
+            self._send_json(cid, {"type": "done"})
 
     # ------------------------------------------------------------ envio thread-safe
     def _send_json(self, cid, obj):
@@ -616,6 +636,31 @@ class PhoneServer:
             loop.call_soon_threadsafe(q.put_nowait, ("json", obj))
         except Exception:
             pass
+
+    def _send_all_json(self, obj):
+        with self._lock:
+            targets = [(cid, q, loop) for cid, (_ws, q, loop) in self.clients.items()]
+        for cid, q, loop in targets:
+            try:
+                loop.call_soon_threadsafe(q.put_nowait, ("json", obj))
+            except Exception:
+                pass
+        return len(targets)
+
+    def notify_turn_done(self):
+        """Avisa o(s) celular(es) que o turno acabou (fala/tarefa concluida) e o botao pode voltar a ouvir."""
+        return self._send_all_json({"type": "done"})
+
+    def notify_say(self, text):
+        """Manda o texto que o Jarvis esta falando para aparecer no cartao do celular."""
+        text = str(text or "").strip()
+        if not text:
+            return 0
+        return self._send_all_json({"type": "say", "text": text})
+
+    def audio_busy(self):
+        with self._lock:
+            return self._audio_busy > 0
 
     def broadcast_bytes(self, data):
         self._audio_seq += 1
@@ -633,15 +678,40 @@ _SERVER = None
 _SERVER_LOCK = threading.Lock()
 
 
+def audio_busy():
+    s = _SERVER
+    return bool(s is not None and s.audio_busy())
+
+
+def notify_turn_done():
+    s = _SERVER
+    if s is None:
+        return 0
+    try:
+        return s.notify_turn_done()
+    except Exception:
+        return 0
+
+
+def notify_say(text):
+    s = _SERVER
+    if s is None:
+        return 0
+    try:
+        return s.notify_say(text)
+    except Exception:
+        return 0
+
+
 def start_phone_server(port=8765, cloudflare=True, transcribe_cb=None, command_cb=None,
-                       on_call_start=None, on_call_end=None):
+                       on_call_start=None, on_call_end=None, cancel_cb=None):
     global _SERVER
     with _SERVER_LOCK:
         if _SERVER is not None:
             return _SERVER
         srv = PhoneServer()
         srv.start(port=port, cloudflare=cloudflare, transcribe_cb=transcribe_cb, command_cb=command_cb,
-                  on_call_start=on_call_start, on_call_end=on_call_end)
+                  on_call_start=on_call_start, on_call_end=on_call_end, cancel_cb=cancel_cb)
         _SERVER = srv
         return srv
 
@@ -671,12 +741,18 @@ def remote_play_file(path):
             dur = float(info.frames) / float(info.samplerate or 1)
         except Exception:
             dur = 0.0
-        if not s.broadcast_bytes(data):
-            return False
-        if dur > 0:
-            time.sleep(min(dur, 90.0))
-        time.sleep(0.12)
-        return True
+        with s._lock:
+            s._audio_busy += 1
+        try:
+            if not s.broadcast_bytes(data):
+                return False
+            if dur > 0:
+                time.sleep(min(dur, 90.0))
+            time.sleep(0.15)
+            return True
+        finally:
+            with s._lock:
+                s._audio_busy = max(0, s._audio_busy - 1)
     except Exception as e:
         _log("remote_play_file falhou: %s" % e)
         return False
