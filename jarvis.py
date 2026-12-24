@@ -76,7 +76,7 @@ DEFAULT_CONFIG = {
     "morning_music_enabled": True,
     "morning_music_auto": True,
     "morning_music_uri": "",
-    "morning_music_volume": 65,
+    "morning_music_volume": 45,
     "morning_news_count": 3,
     "confirm_sensitive": False,
     "min_rms": 28,
@@ -1920,12 +1920,12 @@ def _morning_pick_track():
     return entry
 
 
-def _morning_apply_music_volume(level=65, tries=1, delay=0.35):
-    """Ajusta SO o volume do Spotify para o bom dia (padrao 65%). Retorna info ou None."""
+def _morning_apply_music_volume(level=45, tries=1, delay=0.35):
+    """Ajusta SO o volume do Spotify para o bom dia (padrao 45%). Retorna info ou None."""
     try:
         lvl = max(0, min(100, int(level)))
     except Exception:
-        lvl = 65
+        lvl = 45
     try:
         import pc_control as pc
     except Exception:
@@ -1951,8 +1951,95 @@ def _morning_apply_music_volume(level=65, tries=1, delay=0.35):
     return info
 
 
+def _spotify_running():
+    try:
+        import psutil
+        for p in psutil.process_iter(["name"]):
+            try:
+                if (p.info.get("name") or "").lower() == "spotify.exe":
+                    return True
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return False
+
+
+def _morning_active_device(sp):
+    try:
+        r = sp.requests.get(sp.API_URL + "/me/player/devices", headers=sp._headers(), timeout=20)
+        if r.status_code == 200:
+            devs = r.json().get("devices") or []
+            return next((d for d in devs if d.get("is_active")), None)
+    except Exception as e:
+        debug("Spotify dispositivos falhou: %s" % e)
+    return None
+
+
+def _morning_play_uri(uri, label, sp=None, can_api=False):
+    """Toca a URI: usa a API so se o Spotify ja esta aberto com dispositivo ativo; senao manda a URI direto."""
+    if sp is not None and can_api and _spotify_running():
+        dev = _morning_active_device(sp)
+        if dev:
+            try:
+                sp._play({"uris": [uri]}, dev.get("id"))
+                log("Spotify manha: %s (API)" % label)
+                return True, "api"
+            except Exception as e:
+                debug("Spotify manha API play falhou: %s" % e)
+    try:
+        os.startfile(uri)
+        log("Spotify manha: %s (uri)" % label)
+        return True, "uri"
+    except Exception as e:
+        log("Spotify manha falhou: %s" % e)
+        return False, ""
+
+
+def _morning_wait_audio(min_peak=0.0005, tries=12, delay=0.25):
+    """Mede o pico real da sessao do Spotify. Retorna o pico (>0 = tem som saindo)."""
+    try:
+        import pc_control as pc
+    except Exception:
+        return 1.0
+    best = 0.0
+    for i in range(max(1, int(tries))):
+        try:
+            pk = float(pc.app_audio_peak("spotify") or 0.0)
+            if pk > best:
+                best = pk
+            if pk >= min_peak:
+                return pk
+        except Exception as e:
+            debug("medir audio do Spotify falhou: %s" % e)
+        if i + 1 < int(tries):
+            time.sleep(delay)
+    return best
+
+
+def _morning_restart_spotify(uri=None):
+    """Fecha e reabre o Spotify (ja com a faixa) quando ele esta 'tocando' mas sem sinal de audio."""
+    log("Bom dia: Spotify sem sinal de audio; reiniciando o app")
+    try:
+        import psutil
+        for p in psutil.process_iter(["name"]):
+            try:
+                if (p.info.get("name") or "").lower() == "spotify.exe":
+                    p.kill()
+            except Exception:
+                pass
+    except Exception as e:
+        debug("reiniciar Spotify (matar) falhou: %s" % e)
+    time.sleep(1.6)
+    try:
+        os.startfile(uri or "spotify:")
+    except Exception as e:
+        debug("reabrir Spotify falhou: %s" % e)
+    time.sleep(0.8)
+
+
 def _morning_play_music():
-    """Toca a musica sorteada do dia (Spotify Web API quando da; senao abre a URI)."""
+    """Toca a musica sorteada do dia em ~45%; garante audio de verdade (reinicia o Spotify se estiver mudo)."""
     if not CFG.get("morning_music_enabled", True):
         return False
     auto = bool(CFG.get("morning_music_auto", True))
@@ -1965,56 +2052,41 @@ def _morning_play_music():
         uri = fixed_uri
         label = uri
     try:
-        _mvol = int(CFG.get("morning_music_volume", 65))
+        _mvol = int(CFG.get("morning_music_volume", 45))
     except Exception:
-        _mvol = 65
+        _mvol = 45
     _mvol = max(0, min(100, _mvol))
+    _was_running = _spotify_running()
     # se o Spotify ja estiver aberto, deixa o volume do app no nivel do bom dia antes de tocar
-    _vol_done = _morning_apply_music_volume(_mvol, tries=1) is not None
-    played = False
+    _vol_done = _morning_apply_music_volume(_mvol, tries=1) is not None if _was_running else False
+    sp = None
+    can_api = False
     try:
-        from jarvis_tools import _spotify as sp
-        scfg = sp._load_cfg()
-        can_api = bool(sp._client_id() and (scfg.get("refresh_token") or
-                                             (scfg.get("access_token") and float(scfg.get("expires_at", 0) or 0) > time.time())))
-        if can_api:
-            def _active_device():
-                try:
-                    r = sp.requests.get(sp.API_URL + "/me/player/devices", headers=sp._headers(), timeout=20)
-                    if r.status_code == 200:
-                        devs = r.json().get("devices") or []
-                        return next((d for d in devs if d.get("is_active")), None)
-                except Exception:
-                    pass
-                return None
-            dev = _active_device()
-            if dev is None:
-                try:
-                    import pc_control as pc
-                    pc.launch_app("spotify")
-                except Exception:
-                    pass
-                for _ in range(10):
-                    time.sleep(0.4)
-                    dev = _active_device()
-                    if dev:
-                        break
-            if dev:
-                sp._play({"uris": [uri]}, dev.get("id"))
-                played = True
-                log("Spotify manha: %s (API)" % label)
+        from jarvis_tools import _spotify as sp_mod
+        sp = sp_mod
+        cfg = sp._load_cfg()
+        can_api = bool(sp._client_id() and (cfg.get("refresh_token") or
+                                             (cfg.get("access_token") and float(cfg.get("expires_at", 0) or 0) > time.time())))
     except Exception as e:
-        debug("Spotify manha API falhou: %s" % e)
+        debug("Spotify API indisponivel no bom dia: %s" % e)
+    # frio: abre direto pela URI da faixa (abrir so 'spotify:' e mandar a faixa depois da erro/silencio no cold start)
+    played, via = _morning_play_uri(uri, label, sp, can_api)
     if not played:
-        try:
-            os.startfile(uri)
-            played = True
-            log("Spotify manha: %s (uri)" % label)
-        except Exception as e:
-            log("Spotify manha falhou: %s" % e)
-    if played and not _vol_done:
-        # o app pode ter acabado de abrir: espera a sessao de audio do Spotify aparecer e aplica o volume
-        _morning_apply_music_volume(_mvol, tries=14, delay=0.35)
+        return False
+    if via == "uri":
+        # o app pode levar alguns segundos para criar a sessao de audio; espera e aplica 45%
+        _morning_apply_music_volume(_mvol, tries=30, delay=0.35)
+    else:
+        _morning_apply_music_volume(_mvol, tries=1)
+    peak = _morning_wait_audio(min_peak=0.0005, tries=12, delay=0.25)
+    if peak <= 0.0:
+        # sintoma do chefe: a barra anda, o Spotify diz que esta tocando, mas o pico de audio e zero
+        _morning_restart_spotify(uri)
+        _morning_apply_music_volume(_mvol, tries=30, delay=0.35)
+        peak = _morning_wait_audio(min_peak=0.0005, tries=16, delay=0.25)
+        log("Bom dia: audio do Spotify %s apos reiniciar (pico=%.4f)" % ("ok" if peak > 0 else "ainda sem sinal", peak))
+    else:
+        debug("Bom dia: audio do Spotify confirmado (pico=%.4f)" % peak)
     return played
 
 

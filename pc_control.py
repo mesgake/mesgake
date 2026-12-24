@@ -474,6 +474,28 @@ def app_volume_set(name="spotify", level=None, delta=None, mute=None, toggle_mut
     return app_volume_get(name)
 
 
+def app_audio_peak(name="spotify"):
+    """Pico de audio (0..1) da sessao do app; 0 = app 'tocando' mas sem sinal de som de verdade."""
+    try:
+        from pycaw.pycaw import IAudioMeterInformation
+        _, entries = _app_audio_sessions(name)
+        best = 0.0
+        for ent in entries:
+            try:
+                sess = ent["sess"]
+                ctl = getattr(sess, "_ctl", None) or getattr(sess, "ctl", None)
+                if ctl is None:
+                    continue
+                peak = float(ctl.QueryInterface(IAudioMeterInformation).GetPeakValue())
+                if peak > best:
+                    best = peak
+            except Exception:
+                continue
+        return best
+    except Exception:
+        return 0.0
+
+
 def _media_debounce():
     try:
         return max(0.2, float(os.environ.get("JARVIS_MEDIA_DEBOUNCE", "1.0")))
