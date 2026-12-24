@@ -74,7 +74,8 @@ DEFAULT_CONFIG = {
     "startup_greeting_question": True,
     "morning_city": "",
     "morning_music_enabled": True,
-    "morning_music_uri": "spotify:track:6dGnYIeXmHdcikdzNNDMm2",
+    "morning_music_auto": True,
+    "morning_music_uri": "",
     "morning_news_count": 3,
     "confirm_sensitive": False,
     "min_rms": 28,
@@ -1195,18 +1196,19 @@ def _fetch_weather_cached():
 
 
 def _weather_card(data):
-    """Gera um cartao bonito de clima localmente (PNG) para o painel expandido."""
+    """Gera um cartao de clima local (PNG 2.9:1) que cabe inteiro no painel, sem cortar texto."""
     if not data:
         return None
     try:
         from PIL import Image, ImageDraw, ImageFont
-        W, H = 1200, 600
+        W, H = 1200, 410
         img = Image.new("RGB", (W, H), (10, 14, 24))
         d = ImageDraw.Draw(img)
         for y in range(H):
-            d.line([(0, y), (W, y)], fill=(int(10 + 18 * y / H), int(14 + 46 * y / H), int(24 + 82 * y / H)))
-        d.ellipse([800, 110, 1130, 440], outline=(95, 211, 255), width=16)
-        d.ellipse([900, 210, 1030, 340], fill=(95, 211, 255))
+            d.line([(0, y), (W, y)], fill=(int(10 + 20 * y / H), int(16 + 48 * y / H), int(28 + 88 * y / H)))
+        # sol/lua decorativo a direita (dentro da area visivel)
+        d.ellipse([838, 34, 1088, 284], outline=(95, 211, 255), width=14)
+        d.ellipse([918, 94, 1038, 214], fill=(95, 211, 255))
 
         def font(name, size):
             try:
@@ -1217,26 +1219,33 @@ def _weather_card(data):
                 except Exception:
                     return ImageFont.load_default()
 
-        f_label = font("segoeuib.ttf", 26)
-        f_city = font("segoeuib.ttf", 58)
-        f_big = font("segoeuib.ttf", 170)
-        f_desc = font("segoeui.ttf", 46)
-        f_small = font("segoeui.ttf", 30)
-        d.text((64, 46), "JARVIS  ·  CLIMA", font=f_label, fill=(95, 211, 255))
-        d.text((64, 92), str(data.get("city") or "Sua cidade"), font=f_city, fill=(242, 245, 250))
+        f_label = font("segoeuib.ttf", 24)
+        f_city = font("segoeuib.ttf", 46)
+        f_big = font("segoeuib.ttf", 112)
+        f_desc = font("segoeui.ttf", 34)
+        deg = "\u00b0"
+        d.text((48, 16), "JARVIS  \u2022  CLIMA", font=f_label, fill=(95, 211, 255))
+        d.text((48, 42), str(data.get("city") or "Sua cidade"), font=f_city, fill=(242, 245, 250))
         temp = data.get("temp")
-        d.text((64, 180), "%s°" % (temp if temp is not None else "?"), font=f_big, fill=(95, 211, 255))
-        d.text((64, 390), str(data.get("desc") or "").capitalize(), font=f_desc, fill=(240, 244, 250))
+        d.text((48, 86), "%s%s" % (temp if temp is not None else "?", deg), font=f_big, fill=(95, 211, 255))
+        d.text((56, 206), str(data.get("desc") or "").capitalize(), font=f_desc, fill=(240, 244, 250))
+        # linha discreta de detalhes no canto direito (acima do brilho da legenda)
         parts = []
         if data.get("feels") is not None:
-            parts.append("Sensação %s°" % data["feels"])
-        if data.get("tmax") is not None:
-            parts.append("Máx %s°" % data["tmax"])
-        if data.get("tmin") is not None:
-            parts.append("Mín %s°" % data["tmin"])
+            parts.append("Sens. %s%s" % (data["feels"], deg))
+        if data.get("tmax") is not None and data.get("tmin") is not None:
+            parts.append("M\u00e1x %s%s / M\u00edn %s%s" % (data["tmax"], deg, data["tmin"], deg))
         if data.get("rain") is not None:
             parts.append("Chuva %s%%" % data["rain"])
-        d.text((64, 470), "   ·   ".join(parts), font=f_small, fill=(178, 188, 204))
+        if parts:
+            f_small = font("segoeuib.ttf", 22)
+            txt = "   \u2022   ".join(parts)
+            try:
+                tw = d.textlength(txt, font=f_small)
+            except Exception:
+                tw = 380
+            d.rounded_rectangle([W - tw - 78, 304, W - 34, 352], radius=24, fill=(5, 10, 20))
+            d.text((W - tw - 56, 314), txt, font=f_small, fill=(200, 214, 232))
         out = os.path.join(BASE, "cache", "weather_card.png")
         os.makedirs(os.path.dirname(out), exist_ok=True)
         img.save(out)
@@ -1254,12 +1263,13 @@ def _clean_html_text(s):
 
 
 def _extract_item_media(it):
+    """Devolve (imagem, video, descricao_bruta) de um <item> de RSS."""
     img = None
     vid = None
     desc = ""
     for ch in it:
         tag = ch.tag.split("}")[-1].lower()
-        if tag == "description" and ch.text:
+        if tag in ("description", "summary", "encoded") and ch.text and not desc:
             desc = ch.text
         if tag in ("content", "thumbnail", "enclosure"):
             url = ch.attrib.get("url") or ch.attrib.get("href")
@@ -1275,30 +1285,45 @@ def _extract_item_media(it):
         m = re.search(r'<img[^>]+src=["\']([^"\']+)["\']', desc, re.I)
         if m:
             img = m.group(1)
-    return img, vid
+    return img, vid, desc
+
+
+def _news_summary(source, raw_desc, max_len=240):
+    """Resumo curto e limpo para falar depois do titulo (evita legenda de foto do G1)."""
+    s = _clean_html_text(raw_desc)
+    if not s or len(s) < 35:
+        return ""
+    if source == "G1":
+        return ""  # o RSS do G1 mistura legenda/crédito da foto no description
+    # tira creditos comuns do tipo "Foto: ..." / "Imagem: ..."
+    s = re.sub(r"^(?:foto|imagem|cr[eé]dito|divulga[cç][aã]o)\s*:?\s*", "", s, flags=re.I).strip()
+    # so usa frase completa que caiba no limite (nada de cortar no meio e falar reticencias)
+    m = re.search(r"[.!?](?:\s|$)", s)
+    first = s[:m.end()].strip() if m else s
+    if len(first) <= max_len:
+        return first if first[-1] in ".!?" else first + "."
+    return ""
 
 
 def _fetch_news_cached(count=3):
+    import concurrent.futures
     c = _cache_read("morning_news.json")
-    if c and (time.time() - float(c.get("ts", 0))) < 900 and c.get("items"):
-        items = c["items"]
-        if items and isinstance(items[0], str):
-            items = [{"title": t, "image": None, "video": None} for t in items]
-        return items[:count]
+    if c and (time.time() - float(c.get("ts", 0))) < 900 and c.get("items") and c.get("v") == 3:
+        return c["items"][:count]
     feeds = [
-        "https://g1.globo.com/rss/g1/",
-        "https://feeds.bbci.co.uk/portuguese/rss.xml",
-        "https://www.cnnbrasil.com.br/feed/",
-        "https://noticias.uol.com.br/rss/ultimas/feed.xml",
+        ("G1", "https://g1.globo.com/rss/g1/"),
+        ("BBC", "https://feeds.bbci.co.uk/portuguese/rss.xml"),
+        ("CNN", "https://www.cnnbrasil.com.br/feed/"),
     ]
     import urllib.request
     import xml.etree.ElementTree as ET
-    items = []
-    seen = set()
-    for url in feeds:
+
+    def _one(feed):
+        source, url = feed
+        out = []
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 Jarvis/2.0"})
-            with urllib.request.urlopen(req, timeout=6) as r:
+            with urllib.request.urlopen(req, timeout=7) as r:
                 raw = r.read()
             root = ET.fromstring(raw)
             for it in root.iter():
@@ -1309,24 +1334,193 @@ def _fetch_news_cached(count=3):
                     if ch.tag.split("}")[-1].lower() == "title" and ch.text:
                         title = _clean_html_text(ch.text)
                         break
-                if title and 15 <= len(title) <= 160 and title not in seen:
-                    img, vid = _extract_item_media(it)
-                    seen.add(title)
-                    items.append({"title": title, "image": img, "video": vid})
+                if title and 15 <= len(title) <= 180:
+                    low_t = title.lower()
+                    if low_t.startswith(("vídeos:", "videos:", "vídeo:", "video:", "assista:", "ao vivo:")):
+                        continue  # resumo em video / plantao, nao e uma noticia
+                    img, vid, desc_raw = _extract_item_media(it)
+                    out.append({"title": title, "image": img, "video": vid,
+                                "source": source, "summary": _news_summary(source, desc_raw)})
+                if len(out) >= 8:
+                    break
+        except Exception as e:
+            debug("noticias %s falhou: %s" % (source, e))
+        return out
+
+    per_feed = []
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(feeds)) as ex:
+            per_feed = list(ex.map(_one, feeds))
+    except Exception as e:
+        debug("noticias fetch falhou: %s" % e)
+    items = []
+    seen = set()
+    idx = 0
+    # rodizio entre as fontes: G1, BBC, CNN, G1...
+    while len(items) < count and any(idx < len(f) for f in per_feed):
+        for f in per_feed:
+            if idx >= len(f):
+                continue
+            cand = f[idx]
+            t = cand.get("title") or ""
+            key = re.sub(r"\W+", " ", t.lower()).strip()
+            if key and key not in seen:
+                seen.add(key)
+                items.append(cand)
                 if len(items) >= count:
                     break
-            if len(items) >= count:
-                break
-        except Exception as e:
-            debug("noticias %s falhou: %s" % (url, e))
+        idx += 1
     if not items:
-        return (c.get("items")[:count] if c and c.get("items") else None)
+        if c and c.get("items"):
+            old = []
+            for it in c["items"][:count]:
+                if isinstance(it, dict):
+                    it = dict(it)
+                    it.setdefault("source", "")
+                    it.setdefault("summary", "")
+                    old.append(it)
+                elif it:
+                    old.append({"title": str(it), "image": None, "video": None, "source": "", "summary": ""})
+            return old
+        return None
     items = items[:count]
-    _cache_write("morning_news.json", {"ts": time.time(), "items": items})
+    _cache_write("morning_news.json", {"ts": time.time(), "v": 3, "items": items})
     return items
 
 
-def _build_morning_briefing():
+# Pool de abertura de "chefe de filme": energéticas, épicas e classudas. URIs conferidas no Spotify.
+# A cada bom dia o Jarvis sorteia uma, sem repetir as ultimas 15.
+MORNING_BOSS_TRACKS = [
+    {"name": "Also Sprach Zarathustra", "artist": "Richard Strauss", "uri": "spotify:track:6BVWqlNZcNzGs4vFknCXCv"},
+    {"name": "The Ecstasy of Gold", "artist": "Ennio Morricone", "uri": "spotify:track:6PrKZUXJPmBiobMN44yR8Y"},
+    {"name": "Gonna Fly Now (Rocky)", "artist": "Bill Conti", "uri": "spotify:track:7iXYRR70wewzVYzWScm99j"},
+    {"name": "Eye of the Tiger", "artist": "Survivor", "uri": "spotify:track:2HHtWyy5CgaQbC7XSoOb0e"},
+    {"name": "Back in Black", "artist": "AC/DC", "uri": "spotify:track:08mG3Y1vljYA6bvDt4Wqkj"},
+    {"name": "Thunderstruck", "artist": "AC/DC", "uri": "spotify:track:57bgtoPSgt236HzfBOd8kj"},
+    {"name": "Don't Stop Me Now", "artist": "Queen", "uri": "spotify:track:1NHWG8zxSEypSRF3UufrnO"},
+    {"name": "We Are the Champions", "artist": "Queen", "uri": "spotify:track:0saBeiGcu2dECTvAknHPzL"},
+    {"name": "Mr. Blue Sky", "artist": "Electric Light Orchestra", "uri": "spotify:track:2RlgNHKcydI9sayD2Df2xp"},
+    {"name": "Beautiful Day", "artist": "U2", "uri": "spotify:track:0gzqZ9d1jIKo9psEIthwXe"},
+    {"name": "Viva la Vida", "artist": "Coldplay", "uri": "spotify:track:1mea3bSkSGXuIRvnydlB5b"},
+    {"name": "Feeling Good", "artist": "Michael Bublé", "uri": "spotify:track:1AM8QdDFZMq6SrrqUnuQ9P"},
+    {"name": "Stayin' Alive", "artist": "Bee Gees", "uri": "spotify:track:5ubvP9oKmxLUVq506fgLhk"},
+    {"name": "September", "artist": "Earth, Wind & Fire", "uri": "spotify:track:2grjqo0Frpf2okIBiifQKs"},
+    {"name": "I'm Still Standing", "artist": "Elton John", "uri": "spotify:track:1jDJFeK9x3OZboIAHsY9k2"},
+    {"name": "Uptown Funk", "artist": "Mark Ronson, Bruno Mars", "uri": "spotify:track:32OlwWuMpZ6b0aN2RZOeMS"},
+    {"name": "Can't Stop the Feeling!", "artist": "Justin Timberlake", "uri": "spotify:track:6JV2JOEocMgcZxYSZelKcc"},
+    {"name": "Happy", "artist": "Pharrell Williams", "uri": "spotify:track:60nZcImufyMA1MKQY3dcCH"},
+    {"name": "Wake Me Up", "artist": "Avicii", "uri": "spotify:track:0nrRP2bk19rLc0orkWPQk2"},
+    {"name": "On Top of the World", "artist": "Imagine Dragons", "uri": "spotify:track:213x4gsFDm04hSqIUkg88w"},
+    {"name": "High Hopes", "artist": "Panic! At The Disco", "uri": "spotify:track:1rqqCSm0Qe4I9rUvWncaom"},
+    {"name": "The Greatest Show", "artist": "The Greatest Showman", "uri": "spotify:track:4ylWMuGbMXNDgDd8lErEle"},
+    {"name": "Hall of Fame", "artist": "The Script", "uri": "spotify:track:0FB5ILDICqwK6xj7W1RP9u"},
+    {"name": "Titanium", "artist": "David Guetta, Sia", "uri": "spotify:track:0TDLuuLlV54CkRRUOahJb4"},
+    {"name": "Tema da Vitória", "artist": "Eduardo Souto Neto", "uri": "spotify:track:1BSS68HqhYThwCUlidAvub"},
+    {"name": "Born to Run", "artist": "Bruce Springsteen", "uri": "spotify:track:6hTcuIQa0sxrrByu9wTD7s"},
+    {"name": "Baba O'Riley", "artist": "The Who", "uri": "spotify:track:3qiyyUfYe7CRYLucrPmulD"},
+    {"name": "Theme From Shaft", "artist": "Isaac Hayes", "uri": "spotify:track:6XJ20VKnYFNCapjnKit0Md"},
+    {"name": "Mission: Impossible Theme", "artist": "Lalo Schifrin", "uri": "spotify:track:3kj4G0GsVH8C8gkAQ8kEpl"},
+    {"name": "James Bond Theme", "artist": "Monty Norman", "uri": "spotify:track:14GqpIDY8agKfzHjqfzEWM"},
+    {"name": "Theme from Superman", "artist": "John Williams", "uri": "spotify:track:4tABZngfyleLXr5wxHgRxZ"},
+    {"name": "The Avengers", "artist": "Alan Silvestri", "uri": "spotify:track:5SXsXjVJCWeJuf7FHvgBYR"},
+    {"name": "Star Wars (Main Theme)", "artist": "John Williams", "uri": "spotify:track:7a9UUo3zfID7Ik2fTQjRLi"},
+    {"name": "Ain't No Mountain High Enough", "artist": "Marvin Gaye, Tammi Terrell", "uri": "spotify:track:7tqhbajSfrz2F7E1Z75ASX"},
+    {"name": "Good Morning", "artist": "Kanye West", "uri": "spotify:track:6MXXY2eiWkpDCezVCc0cMH"},
+    {"name": "The Magnificent Seven", "artist": "Elmer Bernstein", "uri": "spotify:track:3ZqZyTQBLCahOaZtq7CSa7"},
+]
+_MORNING_RECENT_FILE = os.path.join(TMP, "morning_music_recent.json")
+_MORNING_AVOID_LAST = 15
+
+
+def _morning_recent_read():
+    try:
+        with open(_MORNING_RECENT_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return [str(u) for u in (d.get("recent") or []) if u]
+    except Exception:
+        return []
+
+
+def _morning_recent_write(uris):
+    try:
+        os.makedirs(TMP, exist_ok=True)
+        p = _MORNING_RECENT_FILE + ".tmp"
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump({"recent": uris[-_MORNING_AVOID_LAST:]}, f, ensure_ascii=False)
+        os.replace(p, _MORNING_RECENT_FILE)
+    except Exception as e:
+        debug("morning_music_recent falhou: %s" % e)
+
+
+def _morning_pick_track():
+    """Sorteia uma musica do pool sem repetir as ultimas 15 (o historico fica em tmp)."""
+    recent = _morning_recent_read()
+    blocked = set(recent[-_MORNING_AVOID_LAST:])
+    pool = MORNING_BOSS_TRACKS
+    cands = [t for t in pool if t["uri"] not in blocked] or list(pool)
+    entry = random.choice(cands)
+    recent.append(entry["uri"])
+    _morning_recent_write(recent)
+    return entry
+
+
+def _morning_play_music():
+    """Toca a musica sorteada do dia (Spotify Web API quando da; senao abre a URI)."""
+    if not CFG.get("morning_music_enabled", True):
+        return False
+    auto = bool(CFG.get("morning_music_auto", True))
+    fixed_uri = (CFG.get("morning_music_uri") or "").strip()
+    if auto or not fixed_uri:
+        entry = _morning_pick_track()
+        uri = entry["uri"]
+        label = "%s - %s" % (entry.get("name") or "", entry.get("artist") or "")
+    else:
+        uri = fixed_uri
+        label = uri
+    played = False
+    try:
+        from jarvis_tools import _spotify as sp
+        scfg = sp._load_cfg()
+        can_api = bool(sp._client_id() and (scfg.get("refresh_token") or
+                                             (scfg.get("access_token") and float(scfg.get("expires_at", 0) or 0) > time.time())))
+        if can_api:
+            dev = sp._ensure_device()
+            if dev is None:
+                try:
+                    import pc_control as pc
+                    pc.launch_app("spotify")
+                except Exception:
+                    pass
+                for _ in range(8):
+                    time.sleep(0.4)
+                    dev = sp._ensure_device()
+                    if dev:
+                        break
+            if dev:
+                sp._play({"uris": [uri]}, dev.get("id"))
+                played = True
+                log("Spotify manha: %s (API)" % label)
+    except Exception as e:
+        debug("Spotify manha API falhou: %s" % e)
+    if not played:
+        try:
+            os.startfile(uri)
+            played = True
+            log("Spotify manha: %s (uri)" % label)
+        except Exception as e:
+            log("Spotify manha falhou: %s" % e)
+    return played
+
+
+def _sentence_end(t):
+    t = " ".join((t or "").split()).strip()
+    if not t:
+        return ""
+    return t if t[-1] in ".?!" else t + "."
+
+
+def _build_morning_briefing_sequence():
+    """Monta o bom dia em blocos SEPARADOS: clima e cada noticia falados um por vez, com midia propria."""
     import concurrent.futures
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
         fw = ex.submit(_fetch_weather_bundle)
@@ -1341,61 +1535,48 @@ def _build_morning_briefing():
             news = fn.result(timeout=12)
         except Exception:
             pass
-    parts = []
-    media = []
+    seq = []
     if wb and wb.get("text"):
-        parts.append(wb["text"])
         card = _weather_card(wb.get("data"))
-        if card:
-            media.append({"kind": "image", "src": card, "title": "Clima em %s" % (wb.get("data") or {}).get("city", "")})
-    if news:
-        titles = []
-        for it in news[:3]:
-            if isinstance(it, dict):
-                titles.append(it.get("title") or "")
-                ttl = (it.get("title") or "")[:60]
-                if it.get("video"):
-                    media.append({"kind": "video", "src": it["video"], "title": ttl})
-                elif it.get("image"):
-                    media.append({"kind": "image", "src": it["image"], "title": ttl})
-            elif it:
-                titles.append(str(it))
-        titles = [t for t in titles if t]
-        if titles:
-            parts.append("Nas notícias de hoje, chefe: " + "; ".join(titles[:3]) + ".")
-    text = " ".join(parts).strip()
-    media = [m for m in media if m.get("src")][:4]
-    info = {"title": "Bom dia, chefe — clima e notícias", "media": media} if media else None
-    return text, info
-
-
-def _morning_play_music():
-    if not CFG.get("morning_music_enabled", True):
-        return False
-    uri = (CFG.get("morning_music_uri") or "spotify:track:6dGnYIeXmHdcikdzNNDMm2").strip()
-    try:
-        os.startfile(uri)
-        debug("Spotify manha: %s" % uri)
-        return True
-    except Exception as e:
-        log("Spotify manha falhou: %s" % e)
-        return False
+        media = [{"kind": "image", "src": card, "title": "Clima em %s" % ((wb.get("data") or {}).get("city") or "")}] if card else []
+        seq.append({"text": wb["text"], "gap_before": 0.55,
+                    "info": {"title": "Clima em %s" % ((wb.get("data") or {}).get("city") or ""),
+                             "kind": "weather", "text": wb["text"], "media": media}})
+    items = [it for it in (news or []) if isinstance(it, dict) and it.get("title")]
+    total = len(items)
+    for i, it in enumerate(items, 1):
+        title = str(it.get("title") or "").strip()
+        source = str(it.get("source") or "").strip()
+        summary = str(it.get("summary") or "").strip()
+        src_phrase = {"G1": "do G1", "BBC": "da BBC", "CNN": "da CNN"}.get(source, ("do %s" % source) if source else "de hoje")
+        say = "Notícia %d de %d, %s: %s" % (i, total, src_phrase, _sentence_end(title))
+        if summary:
+            say += " " + _sentence_end(summary)
+        media = []
+        if it.get("video"):
+            media.append({"kind": "video", "src": it["video"], "title": title})
+        elif it.get("image"):
+            media.append({"kind": "image", "src": it["image"], "title": title})
+        seq.append({"text": say, "gap_before": 0.65,
+                    "info": {"title": "Notícias · %s" % (source or "Jornal"), "kind": "news",
+                             "source": source, "index": i, "total": total, "headline": title,
+                             "text": say, "media": media}})
+    return seq
 
 
 def _morning_start(now):
-    """Bom dia de chefe: toca musica no Spotify e busca clima/noticias em segundo plano (sem tokens)."""
+    """Bom dia de chefe: sorteia/toca a musica e busca clima/noticias em segundo plano (sem tokens)."""
     if not CFG.get("morning_enabled", True):
         return (greeting_response("bom dia", now), None)
-    _morning_play_music()
+    threading.Thread(target=_morning_play_music, daemon=True, name="morning-music").start()
 
     def _bg():
         try:
-            res = _build_morning_briefing()
-            if res:
-                text, info = res
-                if text:
-                    with _pending_lock:
-                        _pending_speech.append({"text": text, "info": info})
+            seq = _build_morning_briefing_sequence()
+            if seq:
+                with _pending_lock:
+                    for it in seq:
+                        _pending_speech.append(it)
         except Exception as e:
             debug("morning briefing erro: %s" % e)
 
@@ -3770,8 +3951,12 @@ def _speak_impl(text, cfg=CFG, info=None):
         if not ov_started[0]:
             ov_started[0] = True
             if info is not None:
-                ov_send({"t": "info", "title": info.get("title", ""), "text": clean,
-                         "media": info.get("media", [])})
+                payload = {"t": "info", "title": info.get("title", ""), "text": clean,
+                           "media": info.get("media", [])}
+                for k in ("kind", "source", "headline", "index", "total", "badge"):
+                    if k in info:
+                        payload[k] = info[k]
+                ov_send(payload)
             else:
                 ov_send({"t": "layout", "m": "compact"})
             ov_cap("jarvis", clean)
@@ -5484,13 +5669,22 @@ class Engine:
         if self._drain_chat_requests():
             return True
         item = None
+        now = time.time()
         with _pending_lock:
             if _pending_speech:
-                item = _pending_speech.pop(0)
+                head = _pending_speech[0]
+                if float(head.get("ready_at", 0) or 0) <= now:
+                    item = _pending_speech.pop(0)
         if item is not None:
             self.flush_audio()
             speak(item.get("text") or "", info=item.get("info"))
             self.flush_audio()
+            # proximo item da sequencia (noticias do bom dia) so depois de uma respirada
+            with _pending_lock:
+                if _pending_speech:
+                    nxt = _pending_speech[0]
+                    gap = float(nxt.get("gap_before", 0.55) or 0.0)
+                    nxt["ready_at"] = time.time() + max(0.0, gap)
             self.follow_until = time.time() + float(CFG.get("followup_seconds", 9))
             return True
         job = self.job

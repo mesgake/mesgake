@@ -362,6 +362,12 @@ class Overlay(QWidget):
         self.mode_anim = 0.0
         self.info_title = ""
         self.info_text = ""
+        self.info_kind = ""
+        self.info_source = ""
+        self.info_headline = ""
+        self.info_index = 0
+        self.info_total = 0
+        self.info_anim_t0 = -10.0
         self.media = []
         self.media_images = {}           # idx -> QImage (grade de fotos)
         self.media_status = "empty"      # empty | loading | ok | error
@@ -450,6 +456,11 @@ class Overlay(QWidget):
         self.media = []
         self.media_status = "empty"
         self.info_mode = False
+        self.info_kind = ""
+        self.info_source = ""
+        self.info_headline = ""
+        self.info_index = 0
+        self.info_total = 0
 
     def add_marker(self, label, who, stage):
         desired = float(N_BARS - 1)
@@ -684,6 +695,22 @@ class Overlay(QWidget):
             self.info_mode = True
             self.info_title = str(msg.get("title", "") or "")
             self.info_text = str(msg.get("text", "") or "")
+            self.info_kind = str(msg.get("kind", "") or "")
+            self.info_source = str(msg.get("source", "") or "")
+            self.info_headline = str(msg.get("headline", "") or "")
+            try:
+                self.info_index = int(msg.get("index") or 0)
+            except Exception:
+                self.info_index = 0
+            try:
+                self.info_total = int(msg.get("total") or 0)
+            except Exception:
+                self.info_total = 0
+            self.info_anim_t0 = now - self._fps_t0
+            self._media_cycle = 0.0
+            self._media_idx = 0
+            self._media_fade = 1.0
+            self._media_prev = None
             media = msg.get("media") or []
             self.media = [m for m in media if isinstance(m, dict) and m.get("src")][:4]
             self._start_all_media()
@@ -804,7 +831,7 @@ class Overlay(QWidget):
         # ---- alvo da pildora/card (Dynamic Island) ----
         if self.anim > 0.01:
             if self.info_mode:
-                tw, th = 860.0, (520.0 if self.media else 356.0)
+                tw, th = 860.0, (520.0 if (self.media or self.info_kind == "news") else 356.0)
             else:
                 tw, th = 680.0, 176.0
         elif self.thinking_anim > 0.01:
@@ -1295,10 +1322,88 @@ class Overlay(QWidget):
         p.drawImage(target, img, QRectF(sx, sy, sw, sh))
         p.restore()
 
+    def _draw_news_backdrop(self, p, mrect, t, a, enter=1.0):
+        """Fundo animado de telejornal para noticia sem imagem (grade, brilhos, aneis e faixa)."""
+        x, y, w, h = mrect.x(), mrect.y(), mrect.width(), mrect.height()
+        p.save()
+        clip = QPainterPath()
+        clip.addRoundedRect(mrect, 22, 22)
+        p.setClipPath(clip)
+        # base em gradiente que respira devagar
+        g = QLinearGradient(x, y, x + w, y + h)
+        g.setColorAt(0.0, qcolor("#071426", 255))
+        g.setColorAt(0.45, qcolor("#0d1c3d", 255))
+        g.setColorAt(1.0, qcolor("#1b0f3a", 255))
+        p.setPen(Qt.NoPen)
+        p.setBrush(g)
+        p.drawRect(mrect)
+        # blobs de luz passeando
+        for k, (col, sx, sy, rad, alpha) in enumerate((
+                (LIME, 0.22, 0.34, 0.62, 58), ("#8b5cf6", 0.78, 0.42, 0.58, 66),
+                ("#ff5fa2", 0.55, 0.88, 0.42, 34))):
+            cx = x + w * (sx + 0.08 * math.sin(t * (0.35 + k * 0.11) + k * 1.7))
+            cy = y + h * (sy + 0.07 * math.cos(t * (0.28 + k * 0.09) + k * 0.9))
+            rg = QRadialGradient(QPointF(cx, cy), max(w, h) * rad)
+            rg.setColorAt(0.0, qcolor(col, int(alpha * a)))
+            rg.setColorAt(0.55, qcolor(col, int(alpha * 0.32 * a)))
+            rg.setColorAt(1.0, qcolor(col, 0))
+            p.setBrush(rg)
+            p.drawRect(mrect)
+        # grade diagonal bem discreta (vidro de estudio)
+        p.setPen(QPen(qcolor("#ffffff", int(11 * a)), 1.0))
+        gap = 46.0
+        off = (t * 16.0) % gap
+        k = -h
+        while k < w + gap:
+            p.drawLine(QPointF(x + k + off, y + h), QPointF(x + k + off + h * 0.62, y))
+            k += gap
+        # aneis concentricos pulsando ao redor de um "sol" de luz
+        ox, oy = x + w * 0.76, y + h * 0.44
+        for j in range(4):
+            rr = 34.0 + j * 30.0 + 7.0 * math.sin(t * 1.3 + j * 0.9)
+            col = LIME if j % 2 == 0 else "#a78bfa"
+            pen = QPen(qcolor(col, int((120 - j * 24) * a)), 1.6)
+            pen.setCapStyle(Qt.RoundCap)
+            p.setPen(pen)
+            p.setBrush(Qt.NoBrush)
+            ang = (t * (26 + j * 17) * (1 if j % 2 == 0 else -1)) % 360
+            p.drawArc(QRectF(ox - rr, oy - rr, rr * 2, rr * 2), int(ang * 16), int((110 + j * 28) * 16))
+        p.setPen(Qt.NoPen)
+        gl = QRadialGradient(QPointF(ox, oy), 74.0)
+        gl.setColorAt(0.0, qcolor(LIME, int(150 * a)))
+        gl.setColorAt(0.45, qcolor("#8b5cf6", int(80 * a)))
+        gl.setColorAt(1.0, qcolor("#8b5cf6", 0))
+        p.setBrush(gl)
+        p.drawEllipse(QPointF(ox, oy), 74.0, 74.0)
+        p.setBrush(qcolor("#f4fbff", int(225 * a)))
+        p.drawEllipse(QPointF(ox, oy), 9.0 + 1.8 * math.sin(t * 3.2), 9.0 + 1.8 * math.sin(t * 3.2))
+        # "ticker" de linhas na base esquerda
+        for j in range(3):
+            ly = y + h - 96 + j * 13
+            lw = w * (0.42 - j * 0.09) + 18.0 * math.sin(t * 1.1 + j)
+            p.setPen(Qt.NoPen)
+            p.setBrush(qcolor("#ffffff", int((34 - j * 8) * a)))
+            p.drawRoundedRect(QRectF(x + 26, ly, max(30.0, lw), 5), 2.5, 2.5)
+        # varredura diagonal de luz na entrada
+        if enter < 1.0:
+            bx = x - 180 + (w + 360) * enter
+            band = QLinearGradient(bx, y, bx + 210, y + h)
+            band.setColorAt(0.0, qcolor("#ffffff", 0))
+            band.setColorAt(0.5, qcolor("#ffffff", int(90 * (1.0 - enter * 0.55) * a)))
+            band.setColorAt(1.0, qcolor("#ffffff", 0))
+            p.setPen(Qt.NoPen)
+            p.setBrush(band)
+            p.drawRect(QRectF(bx, y, 210, h))
+        p.restore()
+
     def _paint_island_info(self, p, rect, t, a):
         self._island_shell(p, rect, t, a, "info")
         x, y, w, h = rect.x(), rect.y(), rect.width(), rect.height()
         p.setOpacity(a)
+        is_news = (self.info_kind == "news")
+        has_media = bool(self.media) or is_news
+        info_age = max(0.0, t - float(self.info_anim_t0 or -10.0))
+        info_enter = ease_out_cubic(max(0.0, min(1.0, info_age / 0.62)))
         # cabecalho
         self._draw_orb_avatar(p, x + 46, y + 36, 14.0, t, a, 0.5)
         title = (self.info_title or self.cap_user or "J.A.R.V.I.S").strip()
@@ -1327,10 +1432,13 @@ class Overlay(QWidget):
         vals_h = self._levels(10, t, 0.85)
         self._draw_eq(p, x + w - 232, y + 22, 92, 28, vals_h, a, glow=False)
 
-        if self.media:
-            # area de midia (hero)
+        if has_media:
+            # area de midia (hero) - desliza e aparece suavemente a cada novo item
             mx, my, mw, mh = x + 26, y + 68, w - 52, 276
             mrect = QRectF(mx, my, mw, mh)
+            p.save()
+            p.setOpacity(max(0.0, a * (0.22 + 0.78 * info_enter)))
+            p.translate(0.0, (1.0 - info_enter) * 20.0)
             # fundo placeholder premium
             g0 = QLinearGradient(mx, my, mx + mw, my + mh)
             g0.setColorAt(0.0, qcolor("#0b1a33", 235))
@@ -1356,6 +1464,8 @@ class Overlay(QWidget):
             if img is not None:
                 op = 1.0 if prev is None else max(0.0, min(1.0, self._media_fade))
                 self._draw_image_cover(p, img, mrect, 22, zoom, dx, 0.15 * math.cos(t * 0.2), op)
+            elif is_news:
+                self._draw_news_backdrop(p, mrect, t, a, info_enter)
             else:
                 # placeholder animado enquanto carrega
                 cx, cyy = mrect.x() + mrect.width() / 2.0, mrect.y() + mrect.height() / 2.0
@@ -1392,24 +1502,52 @@ class Overlay(QWidget):
             p.setBrush(sg)
             p.drawRect(mrect)
             p.restore()
-            # badge tipo (IMAGEM/VIDEO) + dots de carrossel
+            # badge do item (NOTICIA i/N, CLIMA ou tipo de midia) + chip da fonte
             cur_item = self.media[0] if self.media and len(self.media) == 1 else None
             idx_now = self._media_idx
             kind = "VÍDEO" if (self.video_index >= 0 and idx_now == self.video_index) else "IMAGEM"
+            badge_txt = kind
+            if is_news:
+                idx_show = max(1, int(self.info_index or 1))
+                tot_show = max(idx_show, int(self.info_total or 1))
+                badge_txt = "NOTÍCIA %d/%d" % (idx_show, tot_show)
+            elif self.info_kind == "weather":
+                badge_txt = "CLIMA"
             f_badge = QFont("Segoe UI Semibold", 7)
             f_badge.setLetterSpacing(QFont.AbsoluteSpacing, 1.4)
             p.setFont(f_badge)
             fm_b = QFontMetrics(f_badge)
-            bw = fm_b.horizontalAdvance(kind) + 34
+            bw = fm_b.horizontalAdvance(badge_txt) + 34
             badge = QRectF(mx + 16, my + 16, bw, 24)
             p.setPen(QPen(qcolor(LIME, int(120 * a)), 1.0))
-            p.setBrush(qcolor("#04070e", int(170 * a)))
+            p.setBrush(qcolor("#04070e", int(185 * a)))
             p.drawRoundedRect(badge, 12, 12)
             p.setPen(Qt.NoPen)
-            p.setBrush(qcolor(LIME, int(225 * a)))
+            # ponto vermelho pulsando para noticia (ao vivo); demais usam a cor do tema
+            if is_news:
+                pulse = 0.55 + 0.45 * math.sin(t * 6.0)
+                p.setBrush(qcolor("#ff5d73", int((150 + 105 * pulse) * a)))
+            else:
+                p.setBrush(qcolor(LIME, int(225 * a)))
             p.drawEllipse(QPointF(badge.x() + 13, badge.y() + 12), 3.2, 3.2)
-            p.setPen(qcolor("#eef8ff", int(230 * a)))
-            p.drawText(badge.adjusted(21, 0, -4, 0), Qt.AlignVCenter | Qt.AlignLeft, kind)
+            p.setPen(qcolor("#eef8ff", int(232 * a)))
+            p.drawText(badge.adjusted(21, 0, -4, 0), Qt.AlignVCenter | Qt.AlignLeft, badge_txt)
+            if is_news and self.info_source:
+                f_src = QFont("Segoe UI Semibold", 8)
+                f_src.setLetterSpacing(QFont.AbsoluteSpacing, 0.8)
+                p.setFont(f_src)
+                fm_s = QFontMetrics(f_src)
+                src_txt = self.info_source.upper()
+                sw = fm_s.horizontalAdvance(src_txt) + 30
+                srect = QRectF(mx + mw - 16 - sw, my + 16, sw, 24)
+                p.setPen(QPen(qcolor("#ffffff", int(58 * a)), 1.0))
+                p.setBrush(qcolor("#04070e", int(185 * a)))
+                p.drawRoundedRect(srect, 12, 12)
+                p.setPen(Qt.NoPen)
+                p.setBrush(qcolor(LIME, int(225 * a)))
+                p.drawEllipse(QPointF(srect.x() + 12, srect.y() + 12), 2.6, 2.6)
+                p.setPen(qcolor("#f2f9ff", int(235 * a)))
+                p.drawText(srect.adjusted(19, 0, -6, 0), Qt.AlignVCenter | Qt.AlignLeft, src_txt)
             # titulo da midia / legenda inferior
             mtitle = ""
             try:
@@ -1426,6 +1564,8 @@ class Overlay(QWidget):
                         mtitle = str(cur_item.get("title") or "").strip()
                 except Exception:
                     mtitle = ""
+            if is_news and self.info_headline:
+                mtitle = self.info_headline
             if not mtitle:
                 mtitle = title
             f_mt = QFont("Segoe UI Semibold", 11)
@@ -1433,15 +1573,42 @@ class Overlay(QWidget):
             p.setFont(f_mt)
             p.setPen(qcolor("#f5faff", int(238 * a)))
             p.drawText(QRectF(mx + 18, my + mh - 38, mw - 130, 24), Qt.AlignVCenter | Qt.AlignLeft, mlines[0] if mlines else "")
-            # dots
-            n_dots = max(1, min(4, len(self.media_images) or len(self.media)))
+            # dots de carrossel / progresso das noticias
+            if is_news:
+                n_dots = max(1, int(self.info_total or 1))
+                active_dot = max(0, int(self.info_index or 1) - 1)
+            else:
+                n_dots = max(1, min(4, len(self.media_images) or len(self.media)))
+                active_dot = (self._media_idx if isinstance(self._media_idx, int) else 0) % n_dots
             if n_dots > 1:
-                dx0 = mx + mw - 18 - n_dots * 12 + 4
+                widths = [18 if k == active_dot % n_dots else 6 for k in range(n_dots)]
+                total_w = sum(widths) + (n_dots - 1) * 6
+                dx0 = mx + mw - 18 - total_w
                 for k in range(n_dots):
-                    active = (k == (self._media_idx if isinstance(self._media_idx, int) else 0) % n_dots)
+                    active = (k == active_dot % n_dots)
                     p.setPen(Qt.NoPen)
-                    p.setBrush(qcolor(LIME_SOFT if active else "#ffffff", int((230 if active else 90) * a)))
-                    p.drawRoundedRect(QRectF(dx0 + k * 12, my + mh - 27, 8 if active else 5, 4), 2, 2)
+                    if is_news and active:
+                        p.setBrush(qcolor(LIME_SOFT, int(238 * a)))
+                    else:
+                        p.setBrush(qcolor(LIME_SOFT if active else "#ffffff", int((230 if active else 92) * a)))
+                    p.drawRoundedRect(QRectF(dx0, my + mh - 27, widths[k], 4), 2, 2)
+                    dx0 += widths[k] + 6
+            # brilho de entrada de cada noticia (faixa diagonal atravessando a midia)
+            if is_news and info_age < 0.95:
+                tr = ease_out_cubic(max(0.0, min(1.0, info_age / 0.9)))
+                bx = mx - 170 + (mw + 340) * tr
+                p.save()
+                clip2 = QPainterPath()
+                clip2.addRoundedRect(mrect, 22, 22)
+                p.setClipPath(clip2)
+                band = QLinearGradient(bx, my, bx + 150, my + mh)
+                band.setColorAt(0.0, qcolor("#ffffff", 0))
+                band.setColorAt(0.5, qcolor("#ffffff", int(78 * (1.0 - tr * 0.6) * a)))
+                band.setColorAt(1.0, qcolor("#ffffff", 0))
+                p.setPen(Qt.NoPen)
+                p.setBrush(band)
+                p.drawRect(QRectF(bx, my, 150, mh))
+                p.restore()
             # borda luminosa da midia
             cone2 = QConicalGradient(QPointF(mx + mw / 2.0, my + mh / 2.0), (t * 38.0) % 360.0)
             cone2.setColorAt(0.0, qcolor(LIME, int(190 * a)))
@@ -1488,6 +1655,8 @@ class Overlay(QWidget):
                 gx.setColorAt(1.0, qcolor("#a78bfa", int(240 * a)))
                 p.setBrush(gx)
                 p.drawRoundedRect(QRectF(pb_x, fy - 2, max(6.0, pb_w * prog), 4), 2, 2)
+            p.restore()
+            p.setOpacity(a)
         else:
             # info sem midia: texto grande com anel/orbe decorativo e animacoes
             text = (self.info_text or self.cap_live or self.cap_jarvis or "").strip()
