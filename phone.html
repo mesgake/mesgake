@@ -438,6 +438,16 @@
 
   // VIVA-VOZ = bem alta (ganho 3x + limitador para nao distorcer); AURICULAR = bem baixinha para encostar no ouvido
   function gainForMode() { return outMode === 'earpiece' ? 0.22 : 3.0; }
+  var sessionWanted = 'auto';
+  // iPhone/iOS: sem controlar o audioSession, o getUserMedia poe o aparelho em "modo chamada" (voz no
+  // fone de ouvido, volume baixo). Em VIVA-VOZ: 'play-and-record' SO enquanto grava; depois solta o mic e
+  // vira 'playback' (alto-falante, volume cheio). Em AURICULAR: fica 'play-and-record' com mic ativo (chamada).
+  function setAudioSession(kind) {
+    sessionWanted = (kind === 'call') ? 'play-and-record' : (kind === 'speaker' ? 'playback' : 'auto');
+    try {
+      if (navigator.audioSession) navigator.audioSession.type = sessionWanted;
+    } catch (e) {}
+  }
   function ensureCtx() {
     try {
       if (!ctx) {
@@ -602,7 +612,7 @@
     $('outEarpiece').classList.toggle('active', outMode === 'earpiece');
     $('outSpeaker').setAttribute('aria-selected', outMode === 'speaker' ? 'true' : 'false');
     $('outEarpiece').setAttribute('aria-selected', outMode === 'earpiece' ? 'true' : 'false');
-    outNote.textContent = outMode === 'speaker' ? 'Voz bem alta no alto-falante do celular' : 'Voz baixinha — encoste no ouvido';
+    outNote.textContent = outMode === 'speaker' ? 'Voz bem alta no alto-falante do celular' : 'Como chamada: voz baixinha, encoste no ouvido';
     $('hangBtn').disabled = (state === 'offline' && !wantConnected);
   }
   function setState(s, extra) {
@@ -641,8 +651,9 @@
     wantConnected = true; reconnectAttempts = 0;
     setState('connecting');
     ensureCtx();
+    setAudioSession('call');   // ordem no iPhone: play-and-record antes do getUserMedia
     var ok = await ensureMic();
-    if (!ok) { wantConnected = false; pendingAuto = false; setState('offline'); return; }
+    if (!ok) { setAudioSession('auto'); wantConnected = false; pendingAuto = false; setState('offline'); return; }
     if (!wantConnected) return;
     openWS();
   }
@@ -661,7 +672,15 @@
       if (ws !== sock) return;
       reconnectAttempts = 0; lastPong = Date.now();
       suppressAudio = false; serverDone = false; turnActive = false;
-      if (!micLive()) { ensureMic().then(function (ok) { if (!ok && ws === sock) { try { sock.close(); } catch (e) {} } }); }
+      if (outMode === 'earpiece') {
+        // AURICULAR = modo chamada: mantem o microfono ativo e a sessao play-and-record (voz no ouvido)
+        setAudioSession('call');
+        if (!micLive()) { ensureMic().then(function (ok) { if (!ok && ws === sock) { try { sock.close(); } catch (e) {} } }); }
+      } else if (!pendingAuto) {
+        // VIVA-VOZ = fora do modo chamada: se nao vai gravar agora, solta o mic e usa playback (alto-falante)
+        if (micLive() && !rec) releaseMic();
+        setAudioSession('speaker');
+      }
       keepAwake();
       ensureCtx();
       setState('ready');
@@ -673,7 +692,11 @@
         setTimeout(function () {
           if (ws !== sock || state !== 'ready') return;
           startRec();
-        }, 260);
+        }, 240);
+        // seguranca: se a gravacao automatica nao comecar, nao deixa o mic prendendo o aparelho em modo chamada
+        setTimeout(function () {
+          if (ws === sock && outMode === 'speaker' && !rec) { releaseMic(); setAudioSession('speaker'); }
+        }, 1800);
       }
     };
     sock.onmessage = function (ev) {
@@ -689,6 +712,7 @@
       if (ws !== sock) return;
       ws = null;
       if (rec) { rec = false; chunks = []; }
+      if (outMode === 'speaker' && micLive()) { releaseMic(); setAudioSession('speaker'); }
       stopPlayback();
       turnActive = false; serverDone = false; pendingAudioJobs = 0;
       if (closingByUs || !wantConnected) return;
@@ -713,8 +737,7 @@
       reconnectTimer = null;
       if (!wantConnected) return;
       if (ws && ws.readyState <= 1) return;
-      if (!micLive()) ensureMic().then(function () { openWS(); });
-      else openWS();
+      openWS();
     }, delay);
   }
   function forceReconnect() {
@@ -722,8 +745,7 @@
     reconnectAttempts = 0;
     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
     if (ws) { try { ws.onclose = null; ws.close(); } catch (e) {} ws = null; }
-    if (!micLive()) ensureMic().then(function () { openWS(); });
-    else openWS();
+    openWS();
   }
   function probeServer() {
     fetch('/health', { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (j) {
@@ -889,8 +911,9 @@
     if (rec) return false;
     if (!wantConnected || !ws || ws.readyState !== 1) return false;
     if (!micLive()) {
+      setAudioSession('call');   // no iPhone: play-and-record antes do getUserMedia
       var ok = await ensureMic();
-      if (!ok) return false;
+      if (!ok) { if (outMode === 'speaker') setAudioSession('speaker'); return false; }
     }
     if (rec || state !== 'ready') return false;
     ensureCtx();
@@ -908,6 +931,11 @@
   function stopAndSend() {
     if (!rec) return;
     rec = false;
+    if (outMode === 'speaker') {
+      // VIVA-VOZ: solta o microfone e sai do "modo chamada" ANTES da resposta tocar -> alto-falante, bem alta
+      releaseMic();
+      setAudioSession('speaker');
+    }
     var now = performance.now();
     var dur = (now - recStart) / 1000;
     var parts = chunks; chunks = [];
@@ -1018,6 +1046,7 @@
     rec = false; chunks = [];
     turnActive = false; serverDone = false;
     closeWS(); stopPlayback(); releaseMic(); releaseWake();
+    setAudioSession('auto');
     if (suppressTimer) { clearTimeout(suppressTimer); suppressTimer = null; }
     suppressAudio = false;
     setSaid('');
@@ -1036,6 +1065,23 @@
     try { localStorage.setItem('jarvis_phone_out', outMode); } catch (e) {}
     ensureCtx();
     applyOutGain();
+    if (wantConnected) {
+      if (outMode === 'earpiece') {
+        // vira "chamada": play-and-record + microfono ativo -> voz no fone de ouvido (baixinha)
+        setAudioSession('call');
+        if (!micLive() && !rec) {
+          ensureMic().then(function () {
+            if (outMode === 'earpiece' && wantConnected) { setAudioSession('call'); trySelectSink(); }
+          });
+        }
+      } else if (!rec) {
+        // viva-voz: solta o mic antes de virar playback -> sai do modo chamada e vai pro alto-falante
+        releaseMic();
+        setAudioSession('speaker');
+      }
+    } else if (outMode === 'speaker' && !rec) {
+      setAudioSession('speaker');
+    }
     trySelectSink();
     refreshTexts();
     blip(1180, 0.028);
@@ -1072,20 +1118,20 @@
       try { ws.send(JSON.stringify({ type: 'ping' })); } catch (e) {}
       if (Date.now() - lastPong > 45000) { try { ws.close(); } catch (e) {} }
     } else if (wantConnected && !reconnectTimer && state !== 'connecting') {
-      if (!micLive()) ensureMic().then(function () { openWS(); });
-      else scheduleReconnect();
+      scheduleReconnect();
     }
   }
   document.addEventListener('visibilitychange', function () {
     if (document.visibilityState === 'visible' && wantConnected) {
       keepAwake();
       ensureCtx();
+      if (outMode === 'earpiece' && !micLive() && !rec) { setAudioSession('call'); ensureMic(); }
       if (!ws || ws.readyState > 1) { if (!reconnectTimer) scheduleReconnect(); }
       else { lastPong = Date.now(); try { ws.send(JSON.stringify({ type: 'ping' })); } catch (e) {} }
     }
   });
   window.addEventListener('online', function () { if (wantConnected && (!ws || ws.readyState > 1)) scheduleReconnect(); });
-  window.addEventListener('pagehide', function () { releaseWake(); });
+  window.addEventListener('pagehide', function () { releaseWake(); if (outMode === 'speaker') releaseMic(); });
   window.addEventListener('beforeunload', function () { closingByUs = true; if (ws) { try { ws.close(); } catch (e) {} } });
 
   /* desbloqueia o audio no primeiro toque em qualquer lugar (iOS) */
@@ -1183,7 +1229,10 @@
   window.JarvisUI = {
     getState: function () {
       return { state: state, output: outMode, gain: outGain ? outGain.gain.value : null, ws: !!(ws && ws.readyState === 1),
-               turnActive: turnActive, serverDone: serverDone, reply: lastReply };
+               turnActive: turnActive, serverDone: serverDone, reply: lastReply,
+               mic: micLive(), rec: rec,
+               session: (function () { try { return navigator.audioSession ? navigator.audioSession.type : null; } catch (e) { return null; } })(),
+               sessionWanted: sessionWanted };
     },
     setOutput: setOutMode,
     forceDone: function () { handleMsg({ type: 'done' }); }
