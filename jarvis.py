@@ -1141,6 +1141,8 @@ def _local_app_volume(n):
     # pergunta simples: "qual o volume do spotify?"
     if not (has_mute_word or up or down or pct is not None) and has_vol and re.search(r"\b(qual|quanto|como|ta|esta)\b", n):
         info = pc.app_volume_get(app)
+        if not info and app == "spotify":
+            info = _spotify_api_volume_info()
         if not info:
             return "Nao achei o %s com som ativo agora, chefe." % app.title()
         _ov_volume_hud(info)
@@ -1150,21 +1152,40 @@ def _local_app_volume(n):
     if has_mute_word:
         unmute = bool(re.search(unmute_re, n))
         info = pc.app_volume_set(app, mute=(not unmute))
-    elif pct is not None:
-        info = pc.app_volume_set(app, level=pct)
-    elif delta_pct is not None:
-        info = pc.app_volume_set(app, delta=delta_pct)
-    elif up or down:
-        intensity = 10
-        if re.search(r"\b(muito|bastante|bem|logo|bastante)\b", n):
-            intensity = 20
-        if re.search(r"\b(pouco|pouquinho|pouca|um pouco|levemente|de leve)\b", n):
-            intensity = 5
-        info = pc.app_volume_set(app, delta=(intensity if up else -intensity))
+    else:
+        want_level = pct
+        want_delta = delta_pct
+        if want_level is None and want_delta is None and (up or down):
+            intensity = 10
+            if re.search(r"\b(muito|bastante|bem|logo|bastante)\b", n):
+                intensity = 20
+            if re.search(r"\b(pouco|pouquinho|pouca|um pouco|levemente|de leve)\b", n):
+                intensity = 5
+            want_delta = intensity if up else -intensity
+        info = pc.app_volume_set(app, level=want_level, delta=want_delta)
+        if info is None and app == "spotify":
+            # reserva: controle de volume do proprio Spotify (Spotify Connect), mesmo sem sessao no mixer do Windows
+            info = _spotify_api_volume_info(level=want_level, delta=want_delta)
     if info is None:
         return "Nao achei o %s com som ativo agora, chefe." % app.title()
     _ov_volume_hud(info)
     return _app_volume_phrase(info, unmute=unmute)
+
+
+def _spotify_api_volume_info(level=None, delta=None):
+    """Volume do Spotify pela API (Spotify Connect): funciona mesmo pausado ou sem sessao no mixer do Windows.
+    Devolve dict no formato do pc_control.app_volume_get ou None."""
+    try:
+        from jarvis_tools import _spotify as _sp
+        res = _sp.player_volume(percent=level, delta=delta)
+    except Exception as e:
+        debug("spotify api volume falhou: %s" % e)
+        return None
+    if not res or not res.get("ok"):
+        return None
+    lvl = max(0, min(100, int(res.get("level", 0))))
+    return {"app": "spotify", "label": "Spotify", "level": lvl, "volume": lvl / 100.0, "mute": False,
+            "process": "Spotify.exe", "sessions": 0, "device": res.get("device") or "Spotify", "via": "spotify_api"}
 
 
 def _local_system_volume(n):
