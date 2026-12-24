@@ -426,7 +426,7 @@
 
   /* ================= audio ================= */
   var AC = window.AudioContext || window.webkitAudioContext;
-  var ctx = null, outGain = null, micStream = null, micSource = null, proc = null, zeroGain = null;
+  var ctx = null, outGain = null, outComp = null, micStream = null, micSource = null, proc = null, zeroGain = null;
   var speakAnalyser = null, speakBuf = null;
   var inRate = 48000;
   var rec = false, chunks = [], recStart = 0;
@@ -436,7 +436,8 @@
   var turnActive = false, serverDone = false, gotAudio = false, turnSpeech = '', suppressAudio = false, suppressTimer = null;
   var rippleAt = 0;
 
-  function gainForMode() { return outMode === 'earpiece' ? 0.22 : 1.0; }
+  // VIVA-VOZ = bem alta (ganho 3x + limitador para nao distorcer); AURICULAR = bem baixinha para encostar no ouvido
+  function gainForMode() { return outMode === 'earpiece' ? 0.22 : 3.0; }
   function ensureCtx() {
     try {
       if (!ctx) {
@@ -445,8 +446,21 @@
         try {
           outGain = ctx.createGain();
           outGain.gain.value = gainForMode();
-          outGain.connect(ctx.destination);
         } catch (e) { outGain = null; }
+        try {
+          outComp = ctx.createDynamicsCompressor();
+          outComp.threshold.value = -3;
+          outComp.knee.value = 3;
+          outComp.ratio.value = 10;
+          outComp.attack.value = 0.002;
+          outComp.release.value = 0.15;
+          outGain.connect(outComp);
+          outComp.connect(ctx.destination);
+        } catch (e) {
+          outComp = null;
+          try { outGain.disconnect(); } catch (e2) {}
+          try { outGain.connect(ctx.destination); } catch (e3) {}
+        }
         try {
           ctx.onstatechange = function () {
             if (ctx && ctx.state === 'suspended' && document.visibilityState === 'visible') { try { ctx.resume(); } catch (e) {} }
@@ -588,7 +602,7 @@
     $('outEarpiece').classList.toggle('active', outMode === 'earpiece');
     $('outSpeaker').setAttribute('aria-selected', outMode === 'speaker' ? 'true' : 'false');
     $('outEarpiece').setAttribute('aria-selected', outMode === 'earpiece' ? 'true' : 'false');
-    outNote.textContent = outMode === 'speaker' ? 'Voz no alto-falante do celular' : 'Voz baixinha — encoste no ouvido';
+    outNote.textContent = outMode === 'speaker' ? 'Voz bem alta no alto-falante do celular' : 'Voz baixinha — encoste no ouvido';
     $('hangBtn').disabled = (state === 'offline' && !wantConnected);
   }
   function setState(s, extra) {
