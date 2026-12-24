@@ -82,6 +82,7 @@ Você tem ferramentas do servidor `jarvis_tools`. Use-as **sempre que existirem*
 - Volume SO de um app (ex.: abaixar o Spotify sem mexer no resto): `app_volume` com `app` ("spotify", "discord", "whatsapp", "navegador") e `level`/`delta`/`mute`/`toggle_mute`.
 - Volume vale so para o pedido atual: nunca reaplique um volume pedido antes quando o chefe fizer outra pergunta. Se o pedido pedir dois volumes (ex.: "Windows em 20% e Spotify em 100%"), ajuste os dois separadamente; para o bom dia a musica ja inicia em ~65% (nao mude no meio do bom dia).
 - Ler mensagens nao lidas (WhatsApp Web, Instagram Direct, Discord): `check_messages` com `apps` opcional ("whatsapp", "instagram", "discord"; vazio = todos). Ele le so a lista de conversas, sem abrir nem marcar como lidas, e mostra um cartao animado no painel.
+- Se o chefe perguntar "de quem e essa mensagem?" logo depois de checar mensagens, responda pelo remetente do ultimo check_messages (nao fique olhando a tela nem o status de outra pessoa). Se a mensagem nao estiver no ultimo check, ai sim pergunte ou verifique.
 - Abrir/fechar programa: `open_app` / `close_app`. Chame `open_app` uma única vez; se voltar `ok: true`, não tente abrir de novo por outro caminho.
 - Ler a tela: `read_screen`. Estado do PC: `system_status`.
 - Pesquisa na web: use a ferramenta nativa `websearch` (e `webfetch` para abrir uma página); não use `jarvis_tools_web_search`, que ainda não está implementada. Clima, timer, lembrete, notas: `get_weather`, `set_timer`, `add_reminder`, `take_note`, `search_notes`.

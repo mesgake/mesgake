@@ -1093,11 +1093,16 @@ _MESSAGES_SEND_RE = re.compile(
 _MESSAGES_CHECK_RE = re.compile(
     r"\b(olha|olhar|olhei|ve|ver|checa|checar|checou|confere|conferir|tem|chegou|chegaram|nova|novas|"
     r"nao lidas?|quais|alguma|alguem|mostra|mostrar|o que|le|ler|verifica|verificar)\b")
+# frases que NAO sao pedido de checar mensagens (negacao / "nada a ver")
+_MESSAGES_NEG_RE = re.compile(
+    r"\b(nada a ver|nada haver|nada relacionado|nao tem nada a ver|nao tem nada haver|nao e sobre|nao foi sobre|"
+    r"nao falei|nao estou falando|nao to falando|nao to perguntando|esquece|esqueca|deixa pra la|deixa para la|"
+    r"nao quero|nao precisa|sem falar em|diferente de|nao tem mensagem|nao era mensagem)\b")
 
 
 def _messages_query(n):
     """Retorna a lista de apps para checar ([] = todos) ou None se nao for pedido de leitura de mensagens."""
-    if _MESSAGES_SEND_RE.search(n):
+    if _MESSAGES_SEND_RE.search(n) or _MESSAGES_NEG_RE.search(n):
         return None
     apps = []
     for name, pat in _MESSAGES_APPS:
@@ -1127,11 +1132,66 @@ def _local_messages_command(n):
     if not summary:
         summary = "Nao consegui olhar as mensagens agora, chefe."
     try:
+        # guarda o ultimo check COM mensagens (em memoria) para responder "de quem e essa mensagem?"
+        svcs = res.get("services") or {}
+        if any(isinstance(v, dict) and (v.get("items") or []) for v in svcs.values()):
+            _LAST_MESSAGES["ts"] = time.time()
+            _LAST_MESSAGES["res"] = res
+    except Exception as e:
+        debug("guardar ultimo check falhou: %s" % e)
+    try:
         _set_local_info({"title": "Mensagens", "kind": "messages", "text": summary, "media": [],
                          "services": res.get("services") or {}})
     except Exception as e:
         debug("info de mensagens falhou: %s" % e)
     return summary
+
+
+def _msg_count_pt(n):
+    n = int(n or 1)
+    return "uma mensagem" if n == 1 else ("duas mensagens" if n == 2 else "%d mensagens" % n)
+
+
+_LAST_MSG_ASK_RE = re.compile(
+    r"\b(mensagem|mensagens|quem mandou|quem enviou|quem escreveu|quem falou|de quem|quem era|quem e|"
+    r"o que (ela|ele) (disse|mandou|escreveu)|qual (era )?a mensagem)\b")
+_LAST_MSG_NEW_RE = re.compile(
+    r"\b(olha|olhar|checa|checar|confere|conferir|verifica|verificar|tem|chegou|chegaram|nova|novas|"
+    r"nao lidas?|de novo|outra vez|novamente|atualiza|atualizar|agora)\b")
+
+
+def _local_last_message_answer(n):
+    """Responde 'de quem e essa mensagem?' usando o ultimo check de mensagens (sem tela/OpenCode)."""
+    res = _LAST_MESSAGES.get("res")
+    if not res or (time.time() - float(_LAST_MESSAGES.get("ts") or 0.0)) > 300.0:
+        return None
+    if not _LAST_MSG_ASK_RE.search(n) or _LAST_MSG_NEW_RE.search(n):
+        return None
+    if _MESSAGES_SEND_RE.search(n) or _MESSAGES_NEG_RE.search(n):
+        return None
+    services = res.get("services") or {}
+    by_service = []
+    for key, label in (("whatsapp", "WhatsApp"), ("instagram", "Instagram"), ("discord", "Discord")):
+        st = services.get(key) or {}
+        if not isinstance(st, dict) or not st.get("ok"):
+            continue
+        names = []
+        for it in (st.get("items") or [])[:2]:
+            nm = str(it.get("name") or "").strip() or "alguem"
+            cnt = int(it.get("count") or 1)
+            if key != "instagram" and cnt > 1:
+                nm += " (%s)" % _msg_count_pt(cnt)
+            names.append(nm)
+        if names:
+            by_service.append((label, names))
+    if by_service:
+        if len(by_service) == 1:
+            label, names = by_service[0]
+            who = names[0] if len(names) == 1 else (", ".join(names[:-1]) + " e " + names[-1])
+            return "Quem mandou foi %s, no %s, chefe." % (who, label)
+        parts = ["no %s, %s" % (lbl, ", ".join(names)) for lbl, names in by_service]
+        return "Quem mandou foi " + "; ".join(parts) + ", chefe."
+    return "Nao havia mensagem nova na ultima checagem, chefe."
 
 
 _VOL_VERB_RE = re.compile(
@@ -1234,6 +1294,9 @@ def _local_pc_command(n, orig):
     _vol_resp = _local_volume_command(n)
     if _vol_resp is not None:
         return _vol_resp
+    _last_msg = _local_last_message_answer(n)
+    if _last_msg is not None:
+        return _last_msg
     _msg_resp = _local_messages_command(n)
     if _msg_resp is not None:
         return _msg_resp
@@ -1363,6 +1426,7 @@ def _local_pc_command(n, orig):
 _pending_speech = []
 _pending_lock = threading.Lock()
 _LOCAL_SPEECH_INFO = {"info": None}
+_LAST_MESSAGES = {"ts": 0.0, "res": None}  # ultimo check de mensagens (so em memoria, para responder "de quem e essa mensagem?")
 
 
 def _set_local_info(info):
@@ -2154,6 +2218,13 @@ def local_control_only(text, now):
         v = _local_volume_command(n)
         if v is not None:
             return (v, None)
+    try:
+        la = _local_last_message_answer(n)
+    except Exception as e:
+        debug("resposta sobre ultima mensagem falhou: %s" % e)
+        la = None
+    if la is not None:
+        return (la, None)
     try:
         m = _local_messages_command(n)
     except Exception as e:

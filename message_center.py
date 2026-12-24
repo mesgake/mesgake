@@ -129,30 +129,44 @@ def _wait_js(page, js, timeout=16.0):
 
 
 JS_WA = r"""() => {
+  const clean = (x) => (x || '').replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, '').replace(/\s+/g, ' ').trim();
+  const pick = (el) => {
+    if (!el) return '';
+    const t = el.querySelector('[title]');
+    if (t) {
+      const v = clean(t.getAttribute('title') || '');
+      if (v) return v;
+    }
+    return clean((el.innerText || '').split('\n')[0] || '');
+  };
   const rows = [...document.querySelectorAll('#pane-side [role="row"]')];
   const out = [];
   for (const r of rows) {
-    const unreadEl = r.querySelector('[data-testid="icon-unread-count"], span[aria-label*="não lida" i], span[aria-label*="unread" i], [aria-label*="mensagens não lidas" i]');
+    const titleEl = r.querySelector('[data-testid="cell-frame-title"]');
+    if (!titleEl) continue;
+    const timeEl = r.querySelector('[data-testid="chat-list-timestamp"]');
+    const prevEl = r.querySelector('[data-testid="cell-frame-secondary"]');
     const labels = [...r.querySelectorAll('[aria-label]')].map(e => e.getAttribute('aria-label') || '').filter(Boolean);
-    const unreadLabel = labels.find(x => /não lida|unread/i.test(x)) || '';
-    if (!unreadEl && !unreadLabel) continue;
-    let lines = (r.innerText || '').split('\n').map(x => x.replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, '').trim()).filter(Boolean);
-    lines = lines.filter(x => !/^(?:\d+\s+)?mensagens?\s+não lidas?$/i.test(x) && !/^unread/i.test(x));
-    // ignora o canal oficial de novidades do proprio WhatsApp (nao e uma conversa do chefe)
-    if (/^whatsapp$/i.test((lines[0] || '').trim()) && lines.some(x => /^novidade\s*:/i.test(x))) continue;
-    if (lines.some(x => /^novidade\s*:.*muse/i.test(x))) continue;
+    const unreadLabel = labels.find(x => /não lida|nao lida|unread/i.test(x)) || '';
+    const badge = r.querySelector('[data-testid="icon-unread-count"]');
+    const unreadEl = badge || r.querySelector('span[aria-label*="não lida" i], span[aria-label*="unread" i], [aria-label*="mensagens não lidas" i]');
+    if (!badge && !unreadEl && !unreadLabel) continue;
+    const name = pick(titleEl);
+    const time = clean(timeEl ? timeEl.innerText : '');
+    const preview = pick(prevEl);
+    if (!name) continue;
+    // ignora o canal oficial de novidades do proprio WhatsApp (nao e conversa do chefe)
+    if (/^whatsapp$/i.test(name) && /^novidade\s*:/i.test(preview)) continue;
+    if (/^novidade\s*:.*muse/i.test(preview)) continue;
     let count = null;
     const src = unreadLabel || (unreadEl ? ((unreadEl.getAttribute('aria-label') || '') + ' ' + (unreadEl.innerText || '')) : '');
     const m = src.match(/(\d+)/);
     if (m) count = parseInt(m[1], 10);
-    if (count === null) {
-      const last = lines[lines.length - 1];
-      if (/^\d+$/.test(last) && parseInt(last, 10) <= 999) { count = parseInt(last, 10); lines.pop(); }
-    } else {
-      const last = lines[lines.length - 1];
-      if (/^\d+$/.test(last) && parseInt(last, 10) === count) lines.pop();
+    if (count === null && badge) {
+      const bm = (badge.innerText || '').match(/(\d+)/);
+      if (bm) count = parseInt(bm[1], 10);
     }
-    out.push({name: lines[0] || '', time: lines[1] || '', preview: lines.slice(2).join(' ').trim(), count: count || 1});
+    out.push({name: name, time: time, preview: preview, count: count || 1});
   }
   const seen = new Set();
   return out.filter(x => x.name && !seen.has(x.name) && seen.add(x.name));
@@ -343,9 +357,20 @@ def _join_items(items, limit=3):
     return "; ".join(parts)
 
 
+def _empty_phrase(labels_list):
+    names = ["no %s" % x for x in labels_list]
+    if not names:
+        return ""
+    if len(names) == 1:
+        return names[0]
+    return ", ".join(names[:-1]) + " nem " + names[-1]
+
+
 def _build_summary(services):
     labels = SERVICE_LABELS
     blocks = []
+    empty_labels = []
+    errors = []
     any_ok = False
     any_unread = False
     for key in ("whatsapp", "instagram", "discord"):
@@ -353,7 +378,7 @@ def _build_summary(services):
             continue
         st = services.get(key) or {"ok": False, "error": "Nao verifiquei."}
         if not st.get("ok"):
-            blocks.append("%s: nao consegui olhar agora (%s)" % (labels[key], st.get("error") or "sem resposta"))
+            errors.append("%s: nao consegui olhar agora (%s)" % (labels[key], st.get("error") or "sem resposta"))
             continue
         any_ok = True
         items = st.get("items") or []
@@ -364,6 +389,8 @@ def _build_summary(services):
             if items:
                 any_unread = True
                 blocks.append("%s: %s." % (labels[key], _join_items(items, 3)))
+            else:
+                empty_labels.append(labels[key])
         else:
             segs = []
             if items:
@@ -380,16 +407,20 @@ def _build_summary(services):
                     big.get("name") or "Servidor", _mans(int(big.get("count") or 1))))
             if segs:
                 blocks.append("%s: %s." % (labels[key], "; ".join(segs)))
-    # remove detalhe tecnico do WhatsApp/Instagram quando tudo vazio
-    ok_blocks = [b for b in blocks if "nao consegui" not in b]
-    if not blocks:
-        return "Nenhuma mensagem nova, chefe."
-    if not any_unread and any_ok:
-        clean = [labels[k] for k in ("whatsapp", "instagram", "discord") if k in services and (services.get(k) or {}).get("ok")]
-        head = "Nenhuma mensagem nova no %s." % (", ".join(clean[:-1]) + " nem " + clean[-1] if len(clean) > 1 else clean[0]) if clean else "Nenhuma mensagem nova."
-        bad = [b for b in blocks if "nao consegui" in b]
-        return re.sub(r"\.{2,}", ".", " ".join([head] + bad)).strip()
-    return re.sub(r"\.{2,}", ".", " ".join(blocks)).strip().replace(".;", ";").replace(".;", ";")
+            else:
+                empty_labels.append(labels[key])
+    if any_unread:
+        parts = []
+        if empty_labels:
+            parts.append("Nenhuma mensagem nova %s." % _empty_phrase(empty_labels))
+        parts.extend(blocks)
+        parts.extend(errors)
+    elif any_ok:
+        parts = ["Nenhuma mensagem nova %s." % _empty_phrase(empty_labels)] if empty_labels else []
+        parts.extend(errors)
+    else:
+        parts = errors or ["Nenhuma mensagem nova, chefe."]
+    return re.sub(r"\.{2,}", ".", " ".join(parts)).strip().replace(".;", ";")
 
 
 def check_unread(apps=None):
