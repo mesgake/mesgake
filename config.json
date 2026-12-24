@@ -67,6 +67,7 @@
     "morning_music_enabled": true,
     "morning_music_auto": true,
     "morning_music_uri": "",
+    "morning_music_volume": 65,
     "morning_news_count": 3,
     "ack_after_seconds": 0,
     "ack_queued": false,

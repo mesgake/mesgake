@@ -76,6 +76,7 @@ DEFAULT_CONFIG = {
     "morning_music_enabled": True,
     "morning_music_auto": True,
     "morning_music_uri": "",
+    "morning_music_volume": 65,
     "morning_news_count": 3,
     "confirm_sensitive": False,
     "min_rms": 28,
@@ -1003,14 +1004,14 @@ def _local_app_volume(n):
             intensity = 5
         info = pc.app_volume_set(app, delta=(intensity if up else -intensity))
     if info is None:
-        return "Nao achei o %s tocando agora, chefe. O volume so do app funciona quando ele esta com som ativo." % app.title()
+        return "Nao achei o %s com som ativo agora, chefe." % app.title()
     _ov_volume_hud(info)
     return _app_volume_phrase(info, unmute=unmute)
 
 
 def _local_system_volume(n):
     """Volume GERAL do Windows: porcentagem exata ('coloca o volume em 40%'), sobe/abaixa e mudo."""
-    if not re.search(r"\b(volume|som)\b", n) and not re.search(r"\b(mudo|muta|mutar|mute|silencia|silenciar|silencie|desmuta|desmutar|desilencia|desilenciar)\b", n):
+    if not re.search(r"\b(volume|som|windows|computador|pc)\b", n) and not re.search(r"\b(mudo|muta|mutar|mute|silencia|silenciar|silencie|desmuta|desmutar|desilencia|desilenciar)\b", n):
         return None
     try:
         import pc_control as pc
@@ -1133,12 +1134,86 @@ def _local_messages_command(n):
     return summary
 
 
+_VOL_VERB_RE = re.compile(
+    r"\b(aumenta|aumentar|sobe|subir|eleva|elevar|abaixa|abaixar|baixa|baixar|diminui|diminuir|reduz|reduzir|"
+    r"coloca|colocar|deixa|deixar|deixe|poe|bota|botar|muda|mudar|ajusta|ajustar|define|definir)\b")
+_VOL_TARGET_RE = re.compile(
+    r"\b(volume|som|spotify|discord|whatsapp|instagram|navegador|opera|chrome|edge|windows|computador|pc)\b")
+_VOL_SEP_RE = re.compile(r"\s*,\s*|\s+(?:e\s+depois|depois|e)\s+")
+
+
+def _vol_split_clauses(n):
+    """Quebra 'coloca o volume do Windows em 20% e do Spotify em 100%' em duas ordens de volume."""
+    chunks = [c.strip(" ,") for c in _VOL_SEP_RE.split(n or "") if c and c.strip(" ,")]
+    clauses = []
+    cur = ""
+    for ch in chunks:
+        if not cur:
+            cur = ch
+            continue
+        if _VOL_TARGET_RE.search(ch):
+            clauses.append(cur)
+            cur = ch
+        else:
+            cur = (cur + " " + ch).strip()
+    if cur:
+        clauses.append(cur)
+    return clauses
+
+
 def _local_volume_command(n):
+    """Volume geral e/ou por app, inclusive em comandos compostos ('Windows em 20% e Spotify em 100%')."""
     try:
-        r = _local_app_volume(n)
-        if r is not None:
-            return r
-        return _local_system_volume(n)
+        parts = _vol_split_clauses(n)
+        if len(parts) <= 1:
+            r = _local_app_volume(n)
+            if r is not None:
+                return r
+            return _local_system_volume(n)
+        verb_ctx = ""
+        outs = []
+        for seg in parts:
+            has_verb = bool(_VOL_VERB_RE.search(seg))
+            if has_verb:
+                vm = _VOL_VERB_RE.search(seg)
+                if vm:
+                    verb_ctx = vm.group(1)
+            elif verb_ctx:
+                has_num = bool(re.search(
+                    r"\b(?:\d{1,3}\s*(?:%|por\s*cento|porcento)|(?:em|para|pra|no|na)\s+\d{1,3})\b", seg)) \
+                    or "metade" in seg or bool(re.search(r"\b(maximo|maxima|minimo|zero|zerado)\b", seg))
+                # com valor numerico explicito, e alvo (nao "aumenta em X"): trata como nivel exato
+                seg = ("coloca " + seg) if has_num else (verb_ctx + " " + seg)
+            r = None
+            if _APP_VOL_RE.search(seg):
+                r = _local_app_volume(seg)
+            if r is None:
+                r = _local_system_volume(seg)
+            if r is None and _APP_VOL_RE.search(seg):
+                r = _local_app_volume(seg)
+            if r is not None:
+                outs.append(r)
+        if not outs:
+            return None
+        if len(outs) == 1:
+            return outs[0]
+        ok_parts, bad_parts = [], []
+        for o in outs:
+            raw = str(o).strip()
+            t = re.sub(r",\s*chefe\.?$", "", raw, flags=re.I).rstrip(" .")
+            if not t:
+                continue
+            if re.match(r"^(nao |o volume so|desculpe)", normalize(t)):
+                bad_parts.append(t.replace("Nao ", "nao ", 1))
+            else:
+                ok_parts.append(t)
+        if ok_parts and bad_parts:
+            return " e ".join(ok_parts) + ", mas " + "; ".join(bad_parts) + ", chefe."
+        if ok_parts:
+            return " e ".join(ok_parts) + ", chefe."
+        if bad_parts:
+            return "; ".join(bad_parts) + ", chefe."
+        return None
     except Exception as e:
         debug("volume local falhou: %s" % e)
         return None
@@ -1781,6 +1856,37 @@ def _morning_pick_track():
     return entry
 
 
+def _morning_apply_music_volume(level=65, tries=1, delay=0.35):
+    """Ajusta SO o volume do Spotify para o bom dia (padrao 65%). Retorna info ou None."""
+    try:
+        lvl = max(0, min(100, int(level)))
+    except Exception:
+        lvl = 65
+    try:
+        import pc_control as pc
+    except Exception:
+        return None
+    info = None
+    for i in range(max(1, int(tries))):
+        try:
+            info = pc.app_volume_set("spotify", level=lvl)
+        except Exception as e:
+            debug("volume do Spotify no bom dia falhou: %s" % e)
+            info = None
+        if info:
+            break
+        if i + 1 < int(tries):
+            time.sleep(delay)
+    if info:
+        try:
+            ov_send({"t": "vol", "app": info.get("label") or "Spotify",
+                     "level": float(info.get("volume", lvl / 100.0)), "muted": bool(info.get("mute"))})
+        except Exception:
+            pass
+        log("Bom dia: volume do Spotify em %d%%" % int(info.get("level", lvl)))
+    return info
+
+
 def _morning_play_music():
     """Toca a musica sorteada do dia (Spotify Web API quando da; senao abre a URI)."""
     if not CFG.get("morning_music_enabled", True):
@@ -1794,6 +1900,13 @@ def _morning_play_music():
     else:
         uri = fixed_uri
         label = uri
+    try:
+        _mvol = int(CFG.get("morning_music_volume", 65))
+    except Exception:
+        _mvol = 65
+    _mvol = max(0, min(100, _mvol))
+    # se o Spotify ja estiver aberto, deixa o volume do app no nivel do bom dia antes de tocar
+    _vol_done = _morning_apply_music_volume(_mvol, tries=1) is not None
     played = False
     try:
         from jarvis_tools import _spotify as sp
@@ -1835,6 +1948,9 @@ def _morning_play_music():
             log("Spotify manha: %s (uri)" % label)
         except Exception as e:
             log("Spotify manha falhou: %s" % e)
+    if played and not _vol_done:
+        # o app pode ter acabado de abrir: espera a sessao de audio do Spotify aparecer e aplica o volume
+        _morning_apply_music_volume(_mvol, tries=14, delay=0.35)
     return played
 
 
@@ -3775,6 +3891,8 @@ ROUTER_SYSTEM = (
     "Regras: abrir_app serve so para abrir programa instalado. Pedidos de pesquisa, episodio, video ou aba com um assunto usam pesquisar com o termo. "
     "Perguntas de conhecimento (o que e, quem foi, como funciona, quanto e) usam responder com a resposta. "
     "Abrir algo e dar play junto vira sequencia. "
+    "Volume vale SO para o pedido atual: nunca repita volume/volume_app por causa do contexto de um pedido anterior; "
+    "se o pedido atual nao falar de volume, nao mexa no volume. Se pedir dois volumes (ex.: Windows em 20% e Spotify em 100%), ajuste os dois com os valores ditos agora. "
     "Exemplos:\n"
     'Usuario: pesquisa Dragon Ball Super episodio novo -> {"acao":"pesquisar","termo":"Dragon Ball Super episodio novo"}\n'
     'Usuario: abre o navegador e pesquisa gatos -> {"acao":"sequencia","acoes":[{"acao":"abrir_app","nome":"navegador"},{"acao":"pesquisar","termo":"gatos"}]}\n'
