@@ -480,7 +480,7 @@ class PhoneServer:
         by_token = bool(self.token and tok and hmac.compare_digest(tok, self.token))
         if not (by_cookie or by_token):
             return web.Response(status=403, text="Acesso negado. Entre com e-mail e senha no link do Jarvis.")
-        ws = web.WebSocketResponse(max_msg_size=8 * 1024 * 1024, heartbeat=25)
+        ws = web.WebSocketResponse(max_msg_size=8 * 1024 * 1024, heartbeat=35)
         await ws.prepare(request)
         cid = secrets.token_hex(4)
         q = asyncio.Queue()
@@ -506,7 +506,7 @@ class PhoneServer:
                 pass
 
         stask = asyncio.create_task(sender())
-        self._send_json(cid, {"type": "status", "text": "Conectado. Segure o botao para falar."})
+        self._send_json(cid, {"type": "status", "text": "Conectado! Segure o botão e fale."})
         try:
             async for msg in ws:
                 if msg.type == WSMsgType.TEXT:
@@ -516,6 +516,8 @@ class PhoneServer:
                         continue
                     if data.get("type") == "audio":
                         asyncio.create_task(self._handle_audio(cid, str(data.get("data") or "")))
+                    elif data.get("type") == "ping":
+                        self._send_json(cid, {"type": "pong"})
                 elif msg.type == WSMsgType.ERROR:
                     break
         except Exception as e:
@@ -553,13 +555,13 @@ class PhoneServer:
             try:
                 pcm = base64.b64decode(b64, validate=True)
             except Exception:
-                self._send_json(cid, {"type": "error", "text": "Audio invalido."})
+                self._send_json(cid, {"type": "error", "text": "Áudio inválido."})
                 return
             if len(pcm) < 2 * 16000 * 0.3:
-                self._send_json(cid, {"type": "error", "text": "Muito curto. Segure para falar e tente de novo."})
+                self._send_json(cid, {"type": "error", "text": "Muito curto. Segure o botão e fale."})
                 return
             if len(pcm) > 2 * 16000 * 30:
-                self._send_json(cid, {"type": "error", "text": "Audio muito longo (maximo 30 segundos)."})
+                self._send_json(cid, {"type": "error", "text": "Áudio muito longo (máximo 30 segundos)."})
                 return
             self._send_json(cid, {"type": "status", "text": "Transcrevendo..."})
             text = ""
@@ -570,8 +572,8 @@ class PhoneServer:
                 _log("transcricao telefone falhou: %s" % e)
             text = (text or "").strip()
             if not text:
-                self._send_json(cid, {"type": "status", "text": "Nao entendi."})
-                self._send_json(cid, {"type": "error", "text": "Nao entendi. Segure para falar e tente de novo."})
+                self._send_json(cid, {"type": "status", "text": "Não entendi."})
+                self._send_json(cid, {"type": "error", "text": "Não entendi. Segure o botão e fale de novo."})
                 return
             _log("telefone disse: %s" % text[:180])
             self._send_json(cid, {"type": "you_said", "text": text})

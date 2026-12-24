@@ -918,6 +918,7 @@ LOCAL_SITES = [
     ("tiktok", "https://www.tiktok.com/", "TikTok"),
     ("github", "https://github.com/", "GitHub"),
     ("netflix", "https://www.netflix.com/", "Netflix"),
+("crunchyroll", "https://www.crunchyroll.com/pt-br", "Crunchyroll"),
     ("chatgpt", "https://chatgpt.com/", "ChatGPT"),
     ("spotify", "https://open.spotify.com/", "Spotify"),
     ("navegador", "https://www.google.com/", "navegador"),
@@ -4418,7 +4419,7 @@ _FAST_LOCAL_BLOCK_RE = re.compile(
     r"responde|responder|significa|porque|por que|como|quando|qual|quais|quem|onde|quanto)\b")
 _FAST_LOCAL_ACTIONS = {"tocar", "spotify", "pausar", "proxima", "anterior", "abrir_app", "fechar_app",
                        "pesquisar", "tela_cheia_video", "navegador", "volume", "volume_app", "sequencia", "mensagem",
-                       "mover_monitor", "tecla", "desligar_pc", "reiniciar_pc", "cancelar_desligamento"}
+                       "mover_monitor", "tecla", "desligar_pc", "reiniciar_pc", "cancelar_desligamento", "janela"}
 
 
 _FAST_OPEN_RE = re.compile(
@@ -4498,10 +4499,23 @@ def _fast_rule_action(n):
     return {"acao": "sequencia", "acoes": acts[:4]}
 
 
-_FAST_PLAY_RE = re.compile(
+_FAST_PLAY_VERB_RE = re.compile(
     r"^(?:(?:jarvis|ei|oi|por favor|pode|da pra)[, ]+)*"
     r"(?:(?:eu\s+)?(?:quero|queria|pode|da pra)\s+)?"
-    r"(?:toca|tocar|coloca|colocar|poe|por|bota|botar|play|curte|curtir)\s+(.+)$")
+    r"(?:toca|tocar|play|curte|curtir)\s+(.+)$")
+_FAST_PUT_MUSIC_RE = re.compile(
+    r"^(?:(?:jarvis|ei|oi|por favor|pode|da pra)[, ]+)*"
+    r"(?:(?:eu\s+)?(?:quero|queria|pode|da pra)\s+)?"
+    r"(?:coloca|colocar|poe|por|bota|botar)\s+(?:(?:a|o|uma|um|essa|esse)\s+)?"
+    r"(musica|faixa|som|track|hit|playlist|album|artista|banda|rock|funk|pagode|sertanejo|rap|pop|eletronica|mpb|samba|gospel|forro|axe)\b(?:\s+(.+))?$")
+
+
+def _clean_song_target(raw):
+    alvo = str(raw or "")
+    alvo = re.sub(r"\b(?:no|na|do|da|pelo|pela)\s+(?:spotify|app|aplicativo|computador|pc)\b", " ", alvo)
+    alvo = re.sub(r"\b(?:pra|para)\s+mim\b|\b(?:agora|por favor|ai|ae|entao)\b", " ", alvo)
+    alvo = re.sub(r"^(?:(?:a|o|essa|esse|esta|este|uma|um)\s+)?(?:musica|faixa|som|track|hit)(?:\s+|$)", "", alvo.strip())
+    return " ".join(alvo.split()).strip()
 
 
 def _fast_media_rule(n):
@@ -4530,17 +4544,25 @@ def _fast_media_rule(n):
             re.search(r"\b(musica|faixa|track|som|spotify|video|playlist)\b", n) and \
             not re.search(r"\b(proxima|proximo|pula|pular)\b", n):
         return {"acao": "anterior"}
-    m = _FAST_PLAY_RE.match(n)
+    m = _FAST_PLAY_VERB_RE.match(n)
     if m:
-        alvo = m.group(1)
-        alvo = re.sub(r"\b(?:no|na|do|da|pelo|pela)\s+(?:spotify|app|aplicativo|computador|pc)\b", " ", alvo)
-        alvo = re.sub(r"\b(?:pra|para)\s+mim\b|\b(?:agora|por favor|ai|ae|entao)\b", " ", alvo)
-        alvo = re.sub(r"^(?:(?:a|o|essa|esse|esta|este|uma|um)\s+)?(?:musica|faixa|som|track|hit)\s+", "", alvo.strip())
-        alvo = " ".join(alvo.split()).strip()
-        if alvo and len(alvo) >= 2:
-            if alvo in ("spotify", "playlist", "minhas curtidas", "curtidas"):
-                return {"acao": "tocar", "musica": ""}
-            return {"acao": "tocar", "musica": alvo}
+        alvo = _clean_song_target(m.group(1))
+        if len(alvo) == 1:
+            return None
+        if alvo in ("spotify", "playlist", "minhas curtidas", "curtidas"):
+            return {"acao": "tocar", "musica": ""}
+        return {"acao": "tocar", "musica": alvo}
+    m = _FAST_PUT_MUSIC_RE.match(n)
+    if m:
+        noun = m.group(1)
+        rest = _clean_song_target(m.group(2) or "")
+        if noun in ("rock", "funk", "pagode", "sertanejo", "rap", "pop", "eletronica", "mpb", "samba", "gospel", "forro", "axe"):
+            alvo = " ".join((noun + " " + rest).split())
+        else:
+            alvo = rest
+        if alvo in ("spotify", "playlist", "minhas curtidas", "curtidas"):
+            return {"acao": "tocar", "musica": ""}
+        return {"acao": "tocar", "musica": alvo}
     return None
 
 
@@ -4708,6 +4730,30 @@ def _fast_power_rule(n):
     return None
 
 
+_FAST_WINDOW_RE = re.compile(
+    r"^(?:(?:jarvis|ei|oi|por favor|pode|da pra)[, ]+)*"
+    r"(?:(?:eu\s+)?(?:quero|queria|pode)\s+)?"
+    r"(minimiza|minimize|minimizar|maximiza|maximize|maximizar)\s+(.+)$")
+
+
+def _fast_window_rule(n):
+    """'minimiza o Spotify', 'maximiza o Opera' -> acao local 'janela' na hora."""
+    if not n:
+        return None
+    n = re.sub(r"[^a-z0-9 ]+$", "", str(n)).strip()
+    m = _FAST_WINDOW_RE.match(n)
+    if not m:
+        return None
+    modo = "minimizar" if m.group(1).startswith("minim") else "maximizar"
+    alvo = m.group(2).strip()
+    alvo = re.sub(r"^(?:(?:a|o|minha|meu)\s+)?(?:(?:janela|tela)(?:\s+(?:do|da|de))?\s+)?", "", alvo).strip()
+    alvo = re.sub(r"\b(?:pra mim|para mim|agora|por favor|ai|ae|entao)\b", " ", alvo)
+    alvo = " ".join(alvo.split()).strip()
+    if not alvo or len(alvo) > 40:
+        return None
+    return {"acao": "janela", "modo": modo, "nome": alvo}
+
+
 def _fast_local_candidate(n):
     """Pedido com cara de acao simples do PC (musica, abrir app/site, volume...) - pode ir pelo roteador local."""
     if not n:
@@ -4753,6 +4799,8 @@ def _fast_action_ok(a, n):
                 and bool(re.search(r"\b(pc|computador|windows|maquina|note|notebook)\b", n)))
     if a == "cancelar_desligamento":
         return bool(re.search(r"\b(cancela|cancelar|cancele|aborta|abortar|aborte)\b", n))
+    if a == "janela":
+        return bool(re.search(r"\b(minimiza|minimize|minimizar|maximiza|maximize|maximizar)\b", n))
     return False
 
 
@@ -4913,6 +4961,23 @@ def run_local_action(act, command):
         args = act.get("args") if isinstance(act.get("args"), dict) else {}
         res = jarvis_tools.call_tool(nome, args)
         return res.get("detail") if res else None
+    if a == "janela":
+        modo = str(act.get("modo") or "").lower()
+        nome = str(act.get("nome") or "").strip()
+        try:
+            if modo.startswith("minim"):
+                res = pc.minimize_window(nome or None)
+                if res:
+                    return "Pronto, chefe. %s minimizado." % (res.get("title") or nome or "a janela")
+                return "Nao achei a janela de %s aberta, chefe." % (nome or "nenhum aplicativo")
+            if modo.startswith("maxim"):
+                res = pc.maximize_window(nome or None)
+                if res:
+                    return "Pronto, chefe. %s maximizado." % (res.get("title") or nome or "a janela")
+                return "Nao achei a janela de %s aberta, chefe." % (nome or "nenhum aplicativo")
+        except Exception as e:
+            log("janela local falhou: %s" % e)
+        return None
     if a in ("desligar_pc", "reiniciar_pc"):
         flag = "/s" if a == "desligar_pc" else "/r"
         try:
@@ -6427,7 +6492,7 @@ class Engine:
     def rms(self, arr):
         return int(self.np.sqrt(self.np.mean(arr.astype(self.np.float32) ** 2)))
 
-    def transcribe(self, audio_i16, model, beam=1, prompt=None):
+    def transcribe(self, audio_i16, model, beam=1, prompt=None, hotwords=None):
         if getattr(self, "whisper_gpu", False):
             beam = max(int(beam), int(CFG.get("whisper_beam_gpu", 3)))  # beam maior = transcreve melhor
         a = audio_i16.astype(self.np.float32) / 32768.0
@@ -6440,10 +6505,17 @@ class Engine:
         if prompt is None:
             prompt = CFG.get("whisper_prompt") or None
         def _run():
-            segs, info = model.transcribe(a, language=CFG.get("language", "pt"), beam_size=beam,
-                                          vad_filter=True, condition_on_previous_text=False,
-                                          without_timestamps=True, temperature=0.0,
-                                          initial_prompt=(prompt or None))
+            kw = dict(language=CFG.get("language", "pt"), beam_size=beam,
+                      vad_filter=True, condition_on_previous_text=False,
+                      without_timestamps=True, temperature=0.0,
+                      initial_prompt=(prompt or None))
+            if hotwords:
+                kw["hotwords"] = hotwords
+            try:
+                segs, info = model.transcribe(a, **kw)
+            except TypeError:
+                kw.pop("hotwords", None)
+                segs, info = model.transcribe(a, **kw)
             return " ".join(s.text.strip() for s in segs).strip()
         if model is self.small:
             with self._small_lock:
@@ -6675,7 +6747,8 @@ class Engine:
                 self.follow_until = _af_follow
                 return None
             _af_act = (_fast_power_rule(n_cmd) or _fast_monitor_rule(n_cmd) or _fast_screen_rule(n_cmd)
-                       or _fast_rule_action(n_cmd) or _fast_media_rule(n_cmd) or _fast_key_rule(n_cmd))
+                       or _fast_window_rule(n_cmd) or _fast_rule_action(n_cmd) or _fast_media_rule(n_cmd)
+                       or _fast_key_rule(n_cmd))
             if _af_act is not None and _is_fast_local_action(_af_act, n_cmd):
                 log("Modo agente: acao local %s" % _af_act.get("acao"))
                 try:
@@ -6771,7 +6844,8 @@ class Engine:
                 and self.job is None and CFG.get("local_llm_enabled", True)
                 and _fast_local_candidate(n_cmd)):
             fast_act = (_fast_power_rule(n_cmd) or _fast_monitor_rule(n_cmd) or _fast_screen_rule(n_cmd)
-                        or _fast_rule_action(n_cmd) or _fast_media_rule(n_cmd) or _fast_key_rule(n_cmd))
+                        or _fast_window_rule(n_cmd) or _fast_rule_action(n_cmd) or _fast_media_rule(n_cmd)
+                        or _fast_key_rule(n_cmd))
             if fast_act is not None:
                 log("Atalho local por regra: %s %s" % (fast_act.get("acao"),
                                                        fast_act.get("nome") or fast_act.get("musica") or ""))
@@ -7643,8 +7717,8 @@ def _phone_transcribe(pcm16):
         a = _np.frombuffer(pcm16, dtype=_np.int16)
         if len(a) < int(SR * 0.25):
             return ""
-        text = eng.transcribe(a, eng.small, beam=int(CFG.get("phone_whisper_beam", 3)),
-                              prompt=CFG.get("whisper_prompt"))
+        text = eng.transcribe(a, eng.small, beam=int(CFG.get("phone_whisper_beam", 5)),
+                              prompt=CFG.get("whisper_prompt"), hotwords=CFG.get("phone_hotwords"))
         return (text or "").strip()
     except Exception as e:
         log("Telefone: falha ao transcrever: %s" % e)
