@@ -135,8 +135,11 @@ JS_WA = r"""() => {
     const labels = [...r.querySelectorAll('[aria-label]')].map(e => e.getAttribute('aria-label') || '').filter(Boolean);
     const unreadLabel = labels.find(x => /não lida|unread/i.test(x)) || '';
     if (!unreadEl && !unreadLabel) continue;
-    let lines = (r.innerText || '').split('\n').map(x => x.trim()).filter(Boolean);
+    let lines = (r.innerText || '').split('\n').map(x => x.replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, '').trim()).filter(Boolean);
     lines = lines.filter(x => !/^(?:\d+\s+)?mensagens?\s+não lidas?$/i.test(x) && !/^unread/i.test(x));
+    // ignora o canal oficial de novidades do proprio WhatsApp (nao e uma conversa do chefe)
+    if (/^whatsapp$/i.test((lines[0] || '').trim()) && lines.some(x => /^novidade\s*:/i.test(x))) continue;
+    if (lines.some(x => /^novidade\s*:.*muse/i.test(x))) continue;
     let count = null;
     const src = unreadLabel || (unreadEl ? ((unreadEl.getAttribute('aria-label') || '') + ' ' + (unreadEl.innerText || '')) : '');
     const m = src.match(/(\d+)/);
@@ -304,7 +307,20 @@ def _plural(n, s, p=None):
 
 def _msgs(n):
     n = int(n or 1)
-    return "1 mensagem" if n == 1 else "%d mensagens" % n
+    if n == 1:
+        return "uma mensagem"
+    if n == 2:
+        return "duas mensagens"
+    return "%d mensagens" % n
+
+
+def _mans(n):
+    n = int(n or 1)
+    if n == 1:
+        return "uma men\u00e7\u00e3o"
+    if n == 2:
+        return "duas men\u00e7\u00f5es"
+    return "%d men\u00e7\u00f5es" % n
 
 
 def _join_items(items, limit=3):
@@ -358,10 +374,9 @@ def _build_summary(services):
                 any_unread = True
                 # muitos servidores viram so barulho: fala o total e destaca a maior contagem
                 big = max(servers, key=lambda s: int(s.get("count") or 1))
-                segs.append("menções em %d %s (a maior no servidor %s, com %d %s)" % (
+                segs.append("men\u00e7\u00f5es em %d %s (a maior no servidor %s, com %s)" % (
                     len(servers), _plural(len(servers), "servidor", "servidores"),
-                    big.get("name") or "Servidor", int(big.get("count") or 1),
-                    _plural(int(big.get("count") or 1), "menção", "menções")))
+                    big.get("name") or "Servidor", _mans(int(big.get("count") or 1))))
             if segs:
                 blocks.append("%s: %s." % (labels[key], "; ".join(segs)))
     # remove detalhe tecnico do WhatsApp/Instagram quando tudo vazio

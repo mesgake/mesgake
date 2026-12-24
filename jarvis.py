@@ -1510,12 +1510,19 @@ def _clean_html_text(s):
 
 
 def _extract_item_media(it):
-    """Devolve (imagem, video, descricao_bruta) de um <item> de RSS."""
+    """Devolve (imagem, video, descricao_bruta, link) de um <item> de RSS."""
     img = None
     vid = None
     desc = ""
+    link = ""
     for ch in it:
         tag = ch.tag.split("}")[-1].lower()
+        if tag in ("link", "guid") and not link:
+            txt = (ch.text or "").strip()
+            href = (ch.attrib.get("href") or "").strip()
+            cand = txt if txt.startswith("http") else href
+            if cand.startswith("http"):
+                link = cand
         if tag in ("description", "summary", "encoded") and ch.text and not desc:
             desc = ch.text
         if tag in ("content", "thumbnail", "enclosure"):
@@ -1532,7 +1539,53 @@ def _extract_item_media(it):
         m = re.search(r'<img[^>]+src=["\']([^"\']+)["\']', desc, re.I)
         if m:
             img = m.group(1)
-    return img, vid, desc
+    return img, vid, desc, link
+
+
+def _trim_explanation(text, max_len=260):
+    """Limpa a descricao da materia e devolve 1-2 frases completas (sem reticencias/emoji para o TTS)."""
+    import html as _html
+    s = _html.unescape(re.sub(r"<[^>]+>", " ", text or ""))
+    s = re.sub(r"[\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F]", "", s)
+    s = " ".join(s.split()).strip()
+    s = re.sub(r"^(?:assista|veja|leia|ouca|saiba mais|saiba tudo|confira)[^.:!?]{0,50}[:.]\s*", "", s, flags=re.I).strip()
+    s = re.sub(r"\s*[|\u2013-]\s*(?:G1|Globo|GloboNews|BBC News Brasil|BBC|CNN Brasil|CNN|UOL)\s*$", "", s, flags=re.I).strip()
+    if len(s) < 35:
+        return ""
+    if len(s) <= max_len:
+        return s if s[-1] in ".!?" else s + "."
+    cut = s[:max_len]
+    pos = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "))
+    if pos >= 90:
+        return cut[:pos + 1].strip()
+    sp = cut.rfind(" ")
+    if sp > 90:
+        cut = cut[:sp]
+    cut = cut.rstrip(" ,;:-\u2013")
+    return (cut + ".") if cut else ""
+
+
+def _fetch_page_description(url):
+    """Pega a descricao da materia (og:description/description) para explicar a noticia."""
+    if not url:
+        return ""
+    try:
+        import urllib.request
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Jarvis/2.0"})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            raw = r.read(400000).decode("utf-8", "replace")
+        pats = (
+            r'<meta[^>]+(?:property|name)=["\'](?:og:description|twitter:description|description)["\'][^>]*?content=["\']([^"\']+)["\']',
+            r'<meta[^>]+content=["\']([^"\']+)["\'][^>]*?(?:property|name)=["\'](?:og:description|twitter:description|description)["\']',
+        )
+        for pat in pats:
+            for m in re.finditer(pat, raw, re.I | re.S):
+                cand = m.group(1).strip()
+                if len(cand) >= 40:
+                    return cand
+    except Exception as e:
+        debug("descricao da noticia falhou (%s): %s" % (url[:70], e))
+    return ""
 
 
 def _news_summary(source, raw_desc, max_len=240):
@@ -1555,7 +1608,7 @@ def _news_summary(source, raw_desc, max_len=240):
 def _fetch_news_cached(count=3):
     import concurrent.futures
     c = _cache_read("morning_news.json")
-    if c and (time.time() - float(c.get("ts", 0))) < 900 and c.get("items") and c.get("v") == 3:
+    if c and (time.time() - float(c.get("ts", 0))) < 900 and c.get("items") and c.get("v") == 4:
         return c["items"][:count]
     feeds = [
         ("G1", "https://g1.globo.com/rss/g1/"),
@@ -1583,10 +1636,10 @@ def _fetch_news_cached(count=3):
                         break
                 if title and 15 <= len(title) <= 180:
                     low_t = title.lower()
-                    if low_t.startswith(("vídeos:", "videos:", "vídeo:", "video:", "assista:", "ao vivo:")):
+                    if low_t.startswith(("v\u00eddeos:", "videos:", "v\u00eddeo:", "video:", "assista:", "ao vivo:")):
                         continue  # resumo em video / plantao, nao e uma noticia
-                    img, vid, desc_raw = _extract_item_media(it)
-                    out.append({"title": title, "image": img, "video": vid,
+                    img, vid, desc_raw, link = _extract_item_media(it)
+                    out.append({"title": title, "image": img, "video": vid, "link": link,
                                 "source": source, "summary": _news_summary(source, desc_raw)})
                 if len(out) >= 8:
                     break
@@ -1625,13 +1678,30 @@ def _fetch_news_cached(count=3):
                     it = dict(it)
                     it.setdefault("source", "")
                     it.setdefault("summary", "")
+                    it.setdefault("explanation", it.get("summary") or "")
                     old.append(it)
                 elif it:
-                    old.append({"title": str(it), "image": None, "video": None, "source": "", "summary": ""})
+                    old.append({"title": str(it), "image": None, "video": None, "link": "",
+                                "source": "", "summary": "", "explanation": ""})
             return old
         return None
     items = items[:count]
-    _cache_write("morning_news.json", {"ts": time.time(), "v": 3, "items": items})
+
+    # explica cada noticia: usa o resumo do RSS quando esta limpo; senao busca a descricao da materia
+    todo = [it for it in items if not it.get("summary") and it.get("link")]
+    if todo:
+        def _fill(it):
+            it["explanation"] = _trim_explanation(_fetch_page_description(it.get("link") or ""))
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(todo))) as ex:
+                list(ex.map(_fill, todo))
+        except Exception as e:
+            debug("explicacoes das noticias falharam: %s" % e)
+    for it in items:
+        if not it.get("explanation"):
+            it["explanation"] = it.get("summary") or ""
+
+    _cache_write("morning_news.json", {"ts": time.time(), "v": 4, "items": items})
     return items
 
 
@@ -1776,47 +1846,78 @@ def _sentence_end(t):
 
 
 def _build_morning_briefing_sequence():
-    """Monta o bom dia em blocos SEPARADOS: clima e cada noticia falados um por vez, com midia propria."""
+    """Bom dia em blocos: clima com dica, cada noticia explicada e, no fim, pergunta o que fazer hoje."""
     import concurrent.futures
+    import random
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
         fw = ex.submit(_fetch_weather_bundle)
         fn = ex.submit(_fetch_news_cached, int(CFG.get("morning_news_count", 3) or 3))
         wb = None
         news = None
         try:
-            wb = fw.result(timeout=12)
+            wb = fw.result(timeout=15)
         except Exception:
             pass
         try:
-            news = fn.result(timeout=12)
+            news = fn.result(timeout=15)
         except Exception:
             pass
     seq = []
     if wb and wb.get("text"):
-        card = _weather_card(wb.get("data"))
-        media = [{"kind": "image", "src": card, "title": "Clima em %s" % ((wb.get("data") or {}).get("city") or "")}] if card else []
-        seq.append({"text": wb["text"], "gap_before": 0.35, "follow_after": False,
-                    "info": {"title": "Clima em %s" % ((wb.get("data") or {}).get("city") or ""),
-                             "kind": "weather", "text": wb["text"], "media": media}})
+        data = wb.get("data") or {}
+        wtext = str(wb.get("text") or "").strip()
+        # toque pratico no clima (curto, sem alongar)
+        tip = ""
+        try:
+            rain, temp = data.get("rain"), data.get("temp")
+            if rain is not None and int(rain) >= 50:
+                tip = "Se for sair, leva um guarda-chuva."
+            elif temp is not None and int(temp) >= 32:
+                tip = "Bebe bastante \u00e1gua hoje, que o dia promete esquentar."
+            elif temp is not None and int(temp) <= 15:
+                tip = "Leva um casaco, que o dia t\u00e1 frio."
+        except Exception:
+            pass
+        if tip:
+            wtext = wtext.rstrip() + " " + tip
+        card = _weather_card(data)
+        media = [{"kind": "image", "src": card, "title": "Clima em %s" % (data.get("city") or "")}] if card else []
+        seq.append({"text": wtext, "gap_before": 0.35, "follow_after": False,
+                    "info": {"title": "Clima em %s" % (data.get("city") or ""),
+                             "kind": "weather", "text": wtext, "media": media}})
     items = [it for it in (news or []) if isinstance(it, dict) and it.get("title")]
     total = len(items)
+    src_noun = {"G1": "o G1", "BBC": "a BBC", "CNN": "a CNN"}
+    lead_first = ("Come\u00e7ando com %s:", "Abrindo as not\u00edcias com %s:", "Pra come\u00e7ar, %s:")
+    lead_mid = ("Agora, %s:", "Na sequ\u00eancia, %s:", "Outra not\u00edcia, %s:", "Enquanto isso, %s:")
+    lead_last = ("E pra fechar as not\u00edcias, %s:", "Por \u00faltimo, %s:", "E fechando com %s:")
     for i, it in enumerate(items, 1):
         title = str(it.get("title") or "").strip()
         source = str(it.get("source") or "").strip()
-        summary = str(it.get("summary") or "").strip()
-        # fala curto e natural: "Da BBC: <titulo>". O "Noticia 2 de 3" fica so no cartao do overlay.
-        src_phrase = {"G1": "Do G1", "BBC": "Da BBC", "CNN": "Da CNN"}.get(
-            source, ("Do %s" % source) if source else "Agora")
-        say = "%s: %s" % (src_phrase, _sentence_end(title))
+        expl = str(it.get("explanation") or it.get("summary") or "").strip()
+        noun = src_noun.get(source, source or "o jornal")
+        if i == 1:
+            tmpl = random.choice(lead_first)
+        elif i == total:
+            tmpl = random.choice(lead_last)
+        else:
+            tmpl = random.choice(lead_mid)
+        say = (tmpl % noun) + " " + _sentence_end(title)
+        if expl:
+            say += " Entenda: " + _sentence_end(expl)
+        say = re.sub(r"\s+", " ", say).strip()
         media = []
         if it.get("video"):
             media.append({"kind": "video", "src": it["video"], "title": title})
         elif it.get("image"):
             media.append({"kind": "image", "src": it["image"], "title": title})
         seq.append({"text": say, "gap_before": 0.35, "follow_after": False,
-                    "info": {"title": "Notícias · %s" % (source or "Jornal"), "kind": "news",
+                    "info": {"title": "Not\u00edcias \u00b7 %s" % (source or "Jornal"), "kind": "news",
                              "source": source, "index": i, "total": total, "headline": title,
-                             "summary": summary, "text": say, "media": media}})
+                             "summary": expl, "explanation": expl, "text": say, "media": media}})
+    # no final de tudo: pergunta o que o chefe quer fazer hoje e fica ouvindo a resposta (15 s)
+    seq.append({"text": "Agora me conta: o que voc\u00ea quer fazer hoje?", "gap_before": 0.6,
+                "follow_after": True, "follow_seconds": 15.0, "info": None})
     return seq
 
 
@@ -1837,8 +1938,8 @@ def _morning_start(now):
             debug("morning briefing erro: %s" % e)
 
     threading.Thread(target=_bg, daemon=True, name="morning-briefing").start()
-    g = ("Bom dia, chefe! Hoje é %s. Deixa que eu cuido da música, das notícias e do clima "
-         "pra você." % date_text(now))
+    g = ("Bom dia, chefe! Hoje é %s. Deixa que eu cuido da música, do clima e das notícias "
+         "pra você. No final, eu te pergunto o que você quer fazer hoje." % date_text(now))
     return (g, "morning")
 
 
@@ -5989,7 +6090,11 @@ class Engine:
             if more:
                 self.follow_until = 0.0
             elif item.get("follow_after", True):
-                self.follow_until = time.time() + float(CFG.get("followup_seconds", 9))
+                try:
+                    _fsec = float(item.get("follow_seconds") or CFG.get("followup_seconds", 9))
+                except Exception:
+                    _fsec = 9.0
+                self.follow_until = time.time() + _fsec
             else:
                 self.follow_until = 0.0
             return True
