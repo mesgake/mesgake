@@ -107,5 +107,6 @@
     "phone_enabled": true,
     "phone_port": 8765,
     "phone_cloudflare": true,
-    "phone_whisper_beam": 3
+    "phone_whisper_beam": 3,
+    "agent_followup_seconds": 45
 }

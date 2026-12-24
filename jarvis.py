@@ -70,6 +70,7 @@ DEFAULT_CONFIG = {
     "phone_port": 8765,
     "phone_cloudflare": True,
     "phone_whisper_beam": 3,
+    "agent_followup_seconds": 45,
     "tts_punct_guard": True,
     "tts_punct_retries": 1,
     "pc_control_enabled": True,
@@ -548,6 +549,8 @@ def _control_server():
                 log("Escuta cancelada pelo botao PARAR")
             elif msg.get("t") == "game_announce":
                 threading.Thread(target=_announce_game_mode, daemon=True, name="game-announce").start()
+            elif msg.get("t") == "agent_off":
+                threading.Thread(target=_deactivate_agent_by_button, daemon=True, name="agent-off-btn").start()
             elif msg.get("t") == "ping" and msg.get("reply"):
                 try:
                     rs = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -574,6 +577,144 @@ def ensure_overlay():
                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except Exception as e:
         log("Overlay nao iniciou: %s" % e)
+
+
+# ----------------------------------------------------------------------------
+# MODO AGENTE: tela cheia estilo HUD do Homem de Ferro (agent_overlay.py)
+# ----------------------------------------------------------------------------
+_AGENT_MODE_ACTIVE = False
+_AGENT_OVERLAY_PROC = [None]
+
+
+def _agent_mode_command(n):
+    """Retorna 'on', 'off' ou None olhando a frase normalizada."""
+    if not re.search(r"\b(modo agente|modo de agente|modo agent|agent mode)\b", n or ""):
+        return None
+    if re.search(r"\b(desativa\w*|desative|desativado|sair|sai|encerra\w*|fecha\w*|fechar|desliga\w*|desligar|"
+                 r"parar|volta\w*|normal|tirar|tira|suspende\w*)\b", n or ""):
+        return "off"
+    return "on"
+
+
+def _agent_deep_prompt(command):
+    return ("[MODO AGENTE — foco total no chefe] O chefe ativou o modo agente e quer uma resposta completa, profunda e pratica. "
+            "Se for pergunta ou conhecimento, explique com contexto, causas, consequencias, exemplos e detalhes uteis, "
+            "sem markdown pesado. Se for tarefa, execute ate o fim usando todas as ferramentas necessarias "
+            "(websearch/webfetch para pesquisar a fundo na internet, shell, arquivos, midia, etc.); nao pare no meio "
+            "nem responda so um resumo raso. Se houver imagem, video ou arquivo relevante para mostrar, inclua no final "
+            "[[MIDIA: caminho_ou_url | titulo curto]] para aparecer na tela cheia. Pedido do chefe: " + (command or ""))
+
+
+def _close_agent_overlay():
+    proc = _AGENT_OVERLAY_PROC[0]
+    _AGENT_OVERLAY_PROC[0] = None
+    if proc is not None:
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.2)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        try:
+            if proc.poll() is None:
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=6)
+        except Exception:
+            pass
+    # garante que nenhum overlay do modo agente remanescente segure a porta 50505
+    try:
+        import psutil
+        me = os.getpid()
+        for p in psutil.process_iter(["name", "cmdline"]):
+            try:
+                if p.pid == me:
+                    continue
+                nm = (p.info.get("name") or "").lower()
+                if nm not in ("python.exe", "pythonw.exe"):
+                    continue
+                cmd = " ".join(p.info.get("cmdline") or [])
+                if "agent_overlay.py" in cmd:
+                    p.kill()
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def _ensure_agent_overlay():
+    try:
+        # fecha o overlay normal (dynamic island) para liberar a porta 50505
+        ov_send({"t": "quit"})
+        time.sleep(0.35)
+        script = os.path.join(BASE, "agent_overlay.py")
+        if not os.path.exists(script):
+            log("Modo agente: agent_overlay.py nao encontrado")
+            return False
+        py = os.path.join(BASE, ".venv", "Scripts", "pythonw.exe")
+        if not os.path.exists(py):
+            py = sys.executable
+        proc = subprocess.Popen([py, script], cwd=BASE, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        _AGENT_OVERLAY_PROC[0] = proc
+        time.sleep(1.25)
+        log("Modo agente: overlay em tela cheia iniciado (pid=%d)" % proc.pid)
+        return True
+    except Exception as e:
+        log("Modo agente: falha ao iniciar overlay: %s" % e)
+        return False
+
+
+def _enter_agent_mode():
+    global _AGENT_MODE_ACTIVE
+    if _AGENT_MODE_ACTIVE:
+        return
+    _AGENT_MODE_ACTIVE = True
+    log("Modo agente ativado (tela cheia, foco total)")
+    _ensure_agent_overlay()
+    try:
+        ov_state("listening")
+    except Exception:
+        pass
+
+
+def _exit_agent_mode():
+    global _AGENT_MODE_ACTIVE
+    was = _AGENT_MODE_ACTIVE
+    _AGENT_MODE_ACTIVE = False
+    _close_agent_overlay()
+    time.sleep(0.25)
+    try:
+        ensure_overlay()
+    except Exception as e:
+        debug("ensure_overlay ao sair do modo agente: %s" % e)
+    time.sleep(0.55)
+    try:
+        ov_state("listening")
+    except Exception:
+        pass
+    if was:
+        log("Modo agente desativado; overlay normal restaurado")
+
+
+def _deactivate_agent_by_button():
+    if not _AGENT_MODE_ACTIVE:
+        return
+    _exit_agent_mode()
+    try:
+        speak("Modo agente desativado, chefe. Voltando ao normal.")
+    except Exception as e:
+        log("Modo agente: fala de saida falhou: %s" % e)
+    try:
+        eng = _ENGINE[0]
+        if eng is not None:
+            eng.follow_until = 0.0
+    except Exception:
+        pass
 
 
 # ----------------------------------------------------------------------------
@@ -6056,6 +6197,26 @@ class Engine:
                 log("Modo gamer: falha ao descarregar o Ollama: %s" % e)
             ov_send({"t": "quit"})
             return "exit"
+        am = _agent_mode_command(n_cmd)
+        if am == "on":
+            if _AGENT_MODE_ACTIVE:
+                speak("O modo agente ja esta ativado, chefe. Pode falar.")
+                self.follow_until = time.time() + float(CFG.get("agent_followup_seconds", 45))
+                return None
+            _enter_agent_mode()
+            speak("Modo agente ativado, chefe. Tela cheia, foco total em você. Pode perguntar ou pedir qualquer coisa. "
+                  "Para voltar ao normal, diga: desativar modo agente.")
+            self.follow_until = time.time() + float(CFG.get("agent_followup_seconds", 45))
+            return None
+        if am == "off":
+            if not _AGENT_MODE_ACTIVE:
+                speak("O modo agente ja esta desativado, chefe.")
+                self.follow_until = 0.0
+                return None
+            _exit_agent_mode()
+            speak("Modo agente desativado, chefe. Voltando ao normal.")
+            self.follow_until = 0.0
+            return None
         pending = self.pending_confirm if CFG.get("confirm_sensitive", False) else None
         if pending is not None:
             age = time.time() - pending.get("time", 0)
@@ -6080,6 +6241,19 @@ class Engine:
                     ]))
                     self.follow_until = time.time() + 5
                     return None
+        if _AGENT_MODE_ACTIVE:
+            # modo agente = foco total no dialogo: nada de atalho local; tudo vai para o OpenCode com pesquisa profunda
+            if _is_cancel_command(n_cmd):
+                _cancel_current_task("comando de voz")
+                try:
+                    if self.job is not None:
+                        self.job["done"].set()
+                except Exception:
+                    pass
+                speak("Cancelado, chefe.")
+                self.follow_until = time.time() + float(CFG.get("agent_followup_seconds", 45))
+                return None
+            return self._agent_submit(command, source, n_cmd)
         # frase com varias missoes: executa cada parte em ordem
         partes = split_compound(command) if (CFG.get("local_llm_enabled", True) and not confirmed and not oc_primary_now()) else []
         if len(partes) > 1:
@@ -6270,6 +6444,51 @@ class Engine:
         self.follow_until = 0.0
         return None
 
+    def _agent_submit(self, command, source="microfone", n_cmd=""):
+        """Modo agente: envia o pedido ao OpenCode com instrucao de pesquisa profunda, sem atalhos locais."""
+        if not CFG.get("opencode_enabled", False):
+            speak("O OpenCode esta desligado, chefe. Nao consigo fazer a pesquisa profunda do modo agente agora.")
+            self.follow_until = time.time() + float(CFG.get("agent_followup_seconds", 45))
+            return None
+        if self.job is not None and not self.job["done"].is_set():
+            log("Tarefa anterior ainda em andamento; nova fala enfileirada: %s" % command)
+            self.queued_command = {"command": command, "source": source, "time": time.time()}
+            if source == "microfone" and CFG.get("ack_queued", False):
+                speak("Anotado, chefe. Faco isso assim que terminar a tarefa anterior.")
+            self.follow_until = 0.0
+            return None
+        global _CANCEL_TASK_FLAG, _oc_cancel_flag
+        with _oc_lock:
+            _oc_cancel_flag = False
+        _CANCEL_TASK_FLAG = False
+        deep = _agent_deep_prompt(command)
+        job = {
+            "command": command,
+            "source": source,
+            "info_request": True,
+            "done": threading.Event(),
+            "result": None,
+            "started": time.time(),
+            "last_notice": time.time(),
+            "ack_spoken": False,
+            "cancel_requested": False,
+            "chat_id": None,
+        }
+
+        def _bg():
+            try:
+                job["result"] = run_opencode(deep)
+            except Exception:
+                log("Erro handle_transcript: %s" % traceback.format_exc().replace("\n", " | "))
+                job["result"] = "Desculpe, chefe, tive um erro inesperado."
+            finally:
+                job["done"].set()
+
+        self.job = job
+        threading.Thread(target=_bg, daemon=True, name="opencode-job").start()
+        self.follow_until = 0.0
+        return None
+
     def _drain_chat_requests(self):
         """Processa pedidos do chat CMD (arquivos tmp/chat/req_*.json) no loop principal."""
         try:
@@ -6421,7 +6640,13 @@ class Engine:
                 return True
             if q:
                 log("Fala enfileirada expirada (>60s): %s" % q.get("command"))
-            if job["source"] == "microfone":
+            if _AGENT_MODE_ACTIVE and job["source"] == "microfone":
+                try:
+                    _af = float(CFG.get("agent_followup_seconds", 45))
+                except Exception:
+                    _af = 45.0
+                self.follow_until = time.time() + _af
+            elif job["source"] == "microfone":
                 self.follow_until = (time.time() + float(CFG.get("followup_seconds", 9))) if asks_question(spoken) else 0.0
             return True
         # tarefa ainda rodando: aviso curto so se demorar (> ack_after); depois a cada ~20s
@@ -6636,7 +6861,8 @@ class Engine:
                     if self._follow_logged_until != self.follow_until:
                         self._follow_logged_until = self.follow_until
                         log("ESCUTANDO sem palavra de ativacao por %.0fs: pode falar" % remaining)
-                        cue("follow")
+                        if not _AGENT_MODE_ACTIVE:
+                            cue("follow")
                     self._wake_ignore_before = time.time()
                     ov_state("follow")
                     st = self.follow_up_listen(remaining)
@@ -7179,6 +7405,10 @@ def main():
             eng.flush_audio()
         eng.wait_wake_and_command(once=once)
     finally:
+        try:
+            _close_agent_overlay()
+        except Exception:
+            pass
         eng.close_stream()
         _xtts_stop()
         _vision_stop()
