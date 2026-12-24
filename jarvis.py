@@ -1484,16 +1484,25 @@ def _morning_play_music():
         can_api = bool(sp._client_id() and (scfg.get("refresh_token") or
                                              (scfg.get("access_token") and float(scfg.get("expires_at", 0) or 0) > time.time())))
         if can_api:
-            dev = sp._ensure_device()
+            def _active_device():
+                try:
+                    r = sp.requests.get(sp.API_URL + "/me/player/devices", headers=sp._headers(), timeout=20)
+                    if r.status_code == 200:
+                        devs = r.json().get("devices") or []
+                        return next((d for d in devs if d.get("is_active")), None)
+                except Exception:
+                    pass
+                return None
+            dev = _active_device()
             if dev is None:
                 try:
                     import pc_control as pc
                     pc.launch_app("spotify")
                 except Exception:
                     pass
-                for _ in range(8):
+                for _ in range(10):
                     time.sleep(0.4)
-                    dev = sp._ensure_device()
+                    dev = _active_device()
                     if dev:
                         break
             if dev:
