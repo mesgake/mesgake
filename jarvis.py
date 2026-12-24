@@ -588,7 +588,8 @@ _AGENT_OVERLAY_PROC = [None]
 
 def _agent_mode_command(n):
     """Retorna 'on', 'off' ou None olhando a frase normalizada."""
-    if not re.search(r"\b(modo agente|modo de agente|modo agent|agent mode)\b", n or ""):
+    if not (re.search(r"\b(?:modo\s+(?:(?:de|do|da)\s+)?agente|modo\s+(?:da|de)\s+gente|modo\s+agent|agent\s+mode)\b", n or "")
+            or re.search(r"\bmodo\s+a\s+gente\s*$", n or "")):
         return None
     if re.search(r"\b(desativa\w*|desative|desativado|sair|sai|encerra\w*|fecha\w*|fechar|desliga\w*|desligar|"
                  r"parar|volta\w*|normal|tirar|tira|suspende\w*)\b", n or ""):
@@ -1103,9 +1104,12 @@ def _local_app_volume(n):
     up = bool(re.search(r"\b(aumenta|aumentar|sobe|subir|eleva|elevar)\b", n))
     down = bool(re.search(r"\b(abaixa|abaixar|baixa|baixar|diminui|diminuir|reduz|reduzir)\b", n))
     pct = None
-    mp = re.search(r"\b(\d{1,3})\s*(?:%|por\s*cento|porcento)\b", n)
+    mp = re.search(r"\b(\d{1,3})\s*(?:%|por\s*cento|porcento)(?!\w)", n)
     if not mp:
-        mp = re.search(r"\b(?:em|para|pra|a|no)\s+(\d{1,3})\b", n)
+        mp = re.search(r"\b(?:em|para|pra|a|no|de)\s+(\d{1,3})\b", n)
+    if not mp:
+        # o normalize() remove o '%': "spotify 100%" chega aqui como "spotify 100"
+        mp = re.search(r"(?:^|\s)(\d{1,3})\s*$", n)
     if mp:
         try:
             pct = max(0, min(100, int(mp.group(1))))
@@ -1117,7 +1121,14 @@ def _local_app_volume(n):
         pct = 0
     if re.search(r"\b(maximo|maxima|max|tudo)\b", n) and (has_vol or up or re.search(r"\b(deixa|deixar|coloca|colocar|poe|por|bota|botar)\b", n)) and not has_mute_word:
         pct = 100
-    if not (has_mute_word or has_vol or up or down or pct is not None):
+    # "aumenta o spotify em 10" = +10 pontos; "aumenta o spotify para 50" / "coloca em 50" = nivel 50
+    set_verb = bool(re.search(r"\b(coloca|colocar|deixa|deixar|deixe|poe|por|bota|botar|ajusta|ajustar|define|definir|"
+                              r"muda|mudar|seta|setar|para|pra)\b", n))
+    delta_pct = None
+    if (up or down) and not set_verb and pct is not None:
+        delta_pct = pct if up else -pct
+        pct = None
+    if not (has_mute_word or has_vol or up or down or pct is not None or delta_pct is not None):
         return None
     # comando curto ("aumenta o spotify") ou que fala de volume/som/mudo/percentual
     if not (has_mute_word or has_vol or pct is not None or len(words) <= 7):
@@ -1141,6 +1152,8 @@ def _local_app_volume(n):
         info = pc.app_volume_set(app, mute=(not unmute))
     elif pct is not None:
         info = pc.app_volume_set(app, level=pct)
+    elif delta_pct is not None:
+        info = pc.app_volume_set(app, delta=delta_pct)
     elif up or down:
         intensity = 10
         if re.search(r"\b(muito|bastante|bem|logo|bastante)\b", n):
@@ -1184,7 +1197,8 @@ def _local_system_volume(n):
     m_para = re.search(r"\b(?:para|pra)\s+(\d{1,3})\b", n)
     m_em = re.search(r"\b(?:em|de)\s+(\d{1,3})\b", n)
     m_no = re.search(r"\b(?:no|na|ao|a)\s+(\d{1,3})\b", n)
-    m_pct = re.search(r"\b(\d{1,3})\s*(?:%|por\s*cento|porcento)\b", n)
+    m_pct = re.search(r"\b(\d{1,3})\s*(?:%|por\s*cento|porcento)(?!\w)", n)
+    m_solto = re.search(r"(?:^|\s)(\d{1,3})\s*$", n)
     target = None
     delta = None
     if m_para:
@@ -1201,6 +1215,11 @@ def _local_system_volume(n):
             delta = -int(m_pct.group(1)) if down else int(m_pct.group(1))
         else:
             target = int(m_pct.group(1))
+    elif m_solto:
+        if (up or down) and not set_verb:
+            delta = -int(m_solto.group(1)) if down else int(m_solto.group(1))
+        else:
+            target = int(m_solto.group(1))
     elif "metade" in words:
         target = 50
     elif re.search(r"\b(maximo|maxima|max|tudo|100)\b", n):
@@ -1385,7 +1404,7 @@ def _local_volume_command(n):
                     verb_ctx = vm.group(1)
             elif verb_ctx:
                 has_num = bool(re.search(
-                    r"\b(?:\d{1,3}\s*(?:%|por\s*cento|porcento)|(?:em|para|pra|no|na)\s+\d{1,3})\b", seg)) \
+                    r"(?:\b\d{1,3}\s*(?:por\s*cento|porcento)|(?:em|para|pra|no|na)\s+\d{1,3}\b|(?:^|\s)\d{1,3}$)", seg)) \
                     or "metade" in seg or bool(re.search(r"\b(maximo|maxima|minimo|zero|zerado)\b", seg))
                 # com valor numerico explicito, e alvo (nao "aumenta em X"): trata como nivel exato
                 seg = ("coloca " + seg) if has_num else (verb_ctx + " " + seg)
@@ -2402,6 +2421,30 @@ def _cancel_voice_control(n):
     return None
 
 
+def _local_time_answer(n, now):
+    """Horas/data em resposta local instantanea (sem nuvem). Devolve None se nao for pergunta de hora/data."""
+    if not n:
+        return None
+    if re.search(r"\b(que horas|horas agora|hora agora|me diz as horas|me fala as horas|me da as horas|que hora)\b", n) and \
+            not re.search(r"\b(que horas (ele|ela|o |a |voce|vai|comeca|termina|abre|fecha|sai|chega)|a que horas|que horas sao (as|os))\b", n):
+        try:
+            h, m = int(now.hour), int(now.minute)
+            if m == 0:
+                return "Agora s\u00e3o %d horas em ponto, chefe." % h
+            return "Agora s\u00e3o %d horas e %d minutos, chefe." % (h, m)
+        except Exception:
+            return None
+    if re.search(r"\b(que dia (e|eh) hoje|qual (e|eh) a data|data de hoje|hoje (e|eh) que dia|que dia estamos|estamos em que dia|hoje e que dia)\b", n) or \
+            n in ("que dia e hoje", "data de hoje", "que dia eh hoje"):
+        try:
+            wd = ["segunda-feira", "ter\u00e7a-feira", "quarta-feira", "quinta-feira", "sexta-feira", "s\u00e1bado", "domingo"][int(now.weekday())]
+            months = ["janeiro", "fevereiro", "mar\u00e7o", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro", "novembro", "dezembro"]
+            return "Hoje \u00e9 %s, %d de %s de %d, chefe." % (wd, int(now.day), months[int(now.month) - 1], int(now.year))
+        except Exception:
+            return None
+    return None
+
+
 def local_control_only(text, now):
     """Classificador puro usado quando o OpenCode e o principal: so controle (sem efeitos colaterais).
 
@@ -2428,6 +2471,10 @@ def local_control_only(text, now):
         if re.search(r"\bbom dia\b", n):
             return _morning_start(now)
         return (greeting_response(n, now), None)
+    # horas/data: resposta local instantanea, sem esperar a nuvem
+    t_ans = _local_time_answer(n, now)
+    if t_ans is not None:
+        return (t_ans, None)
     # volume (so de um app ou do Windows em %) e leitura de mensagens: controle local puro, sem nuvem
     if re.search(r"\b(volume|som|mudo|muta|mutar|mute|silencia|silenciar|silencie|desmuta|desmutar|"
                  r"desilencia|desilenciar|abaixa|abaixar|baixa|baixar|diminui|diminuir|reduz|reduzir|"
@@ -4338,7 +4385,7 @@ _FAST_LOCAL_VERBS_RE = re.compile(
     r"assiste|assistir|aumenta|aumentar|sobe|subir|abaixa|abaixar|diminui|diminuir|baixa|baixar|"
     r"silencia|silenciar|mudo|muta|mutar|maximiza|maximizar|minimiza|minimizar|"
     r"deixa|deixe|deixar|move|mover|passa|passar|leva|levar|joga|jogar|manda|mandar|"
-    r"pesquisa|pesquisar|procura|procurar|busca|buscar)\b")
+    r"pesquisa|pesquisar|procura|procurar|busca|buscar|aperta|apertar|pressiona|pressionar|pressione|tecla|digita)\b")
 _FAST_LOCAL_BLOCK_RE = re.compile(
     r"\b(arquivos?|pastas?|codigos?|programa|programar|scripts?|python|terminal|prompt|projetos?|"
     r"repositorios?|edita|editar|escreve|escrever|cria|criar|apaga|apagar|deleta|deletar|instala|instalar|"
@@ -4350,7 +4397,7 @@ _FAST_LOCAL_BLOCK_RE = re.compile(
     r"responde|responder|significa|porque|por que|como|quando|qual|quais|quem|onde|quanto)\b")
 _FAST_LOCAL_ACTIONS = {"tocar", "spotify", "pausar", "proxima", "anterior", "abrir_app", "fechar_app",
                        "pesquisar", "tela_cheia_video", "navegador", "volume", "volume_app", "sequencia", "mensagem",
-                       "mover_monitor"}
+                       "mover_monitor", "tecla"}
 
 
 _FAST_OPEN_RE = re.compile(
@@ -4425,6 +4472,112 @@ def _fast_rule_action(n):
     return {"acao": "sequencia", "acoes": acts[:4]}
 
 
+_FAST_PLAY_RE = re.compile(
+    r"^(?:(?:jarvis|ei|oi|por favor|pode|da pra)[, ]+)*"
+    r"(?:(?:eu\s+)?(?:quero|queria|pode|da pra)\s+)?"
+    r"(?:toca|tocar|coloca|colocar|poe|por|bota|botar|play|curte|curtir)\s+(.+)$")
+
+
+def _fast_media_rule(n):
+    """Comandos de musica viram acao local na hora (sem esperar o Ollama/roteador)."""
+    if not n:
+        return None
+    n = re.sub(r"[^a-z0-9 ]+$", "", str(n)).strip()
+    if not n:
+        return None
+    if n in ("pausa", "pausar", "pause", "pausa a musica", "pausa musica", "pausar a musica", "pausar musica",
+             "para a musica", "parar a musica", "pausa o som", "pausa o spotify", "pausa isso"):
+        return {"acao": "pausar"}
+    if n in ("continua", "continuar", "continua a musica", "continua musica", "retoma", "retomar",
+             "retoma a musica", "despausa", "despausar", "despausa a musica", "volta a tocar", "volta a musica", "play"):
+        return {"acao": "tocar", "musica": ""}
+    if re.search(r"\b(proxima|proximo|pula|pular|avanca|avancar)\b", n) and (
+            re.search(r"\b(musica|faixa|track|som|spotify|video|playlist)\b", n) or n in ("proxima", "proximo", "pula", "pular")):
+        return {"acao": "proxima"}
+    if re.search(r"\b(anterior|volta|voltar|retrocede|retroceder)\b", n) and \
+            re.search(r"\b(musica|faixa|track|som|spotify|video|playlist)\b", n) and \
+            not re.search(r"\b(proxima|proximo|pula|pular)\b", n):
+        return {"acao": "anterior"}
+    m = _FAST_PLAY_RE.match(n)
+    if m:
+        alvo = m.group(1)
+        alvo = re.sub(r"\b(?:no|na|do|da|pelo|pela)\s+(?:spotify|app|aplicativo|computador|pc)\b", " ", alvo)
+        alvo = re.sub(r"\b(?:pra|para)\s+mim\b|\b(?:agora|por favor|ai|ae|entao)\b", " ", alvo)
+        alvo = re.sub(r"^(?:(?:a|o|essa|esse|esta|este|uma|um)\s+)?(?:musica|faixa|som|track|hit)\s+", "", alvo.strip())
+        alvo = " ".join(alvo.split()).strip()
+        if alvo and len(alvo) >= 2:
+            if alvo in ("spotify", "playlist", "minhas curtidas", "curtidas"):
+                return {"acao": "tocar", "musica": ""}
+            return {"acao": "tocar", "musica": alvo}
+    return None
+
+
+_FAST_KEY_WORDS = {
+    "esc": "esc", "escape": "esc", "escapar": "esc",
+    "enter": "enter", "entrar": "enter", "return": "enter",
+    "tab": "tab", "espaco": "space", "space": "space", "barra de espaco": "space",
+    "backspace": "backspace", "apagar": "backspace", "delete": "delete", "del": "delete",
+    "insert": "insert", "inserir": "insert", "home": "home", "end": "end",
+    "pageup": "pageup", "pagedown": "pagedown", "pagina para cima": "pageup", "pagina para baixo": "pagedown",
+    "cima": "up", "para cima": "up", "seta para cima": "up", "up": "up",
+    "baixo": "down", "para baixo": "down", "seta para baixo": "down", "down": "down",
+    "esquerda": "left", "para esquerda": "left", "seta para esquerda": "left", "left": "left",
+    "direita": "right", "para direita": "right", "seta para direita": "right", "right": "right",
+    "printscreen": "printscreen", "print screen": "printscreen", "captura de tela": "printscreen", "screenshot": "printscreen",
+    "capslock": "capslock", "windows": "win", "win": "win",
+    "ctrl": "ctrl", "control": "ctrl", "alt": "alt", "shift": "shift", "shift esquerdo": "shift",
+}
+for _i in range(1, 13):
+    _FAST_KEY_WORDS["f%d" % _i] = "f%d" % _i
+_FAST_KEY_RE = re.compile(
+    r"^(?:(?:jarvis|ei|oi|por favor|pode|da pra)[, ]+)*"
+    r"(?:(?:eu\s+)?(?:quero|queria|pode)\s+)?"
+    r"(?:aperta|apertar|apert|pressiona|pressionar|pressione|tecla|digita|aplica|manda)\s+"
+    r"(?:(?:a|o|na|no|em)\s+)?(?:tecla\s+)?(.+)$")
+
+
+def _fast_key_word(tok):
+    if not tok:
+        return None
+    if tok in _FAST_KEY_WORDS:
+        return _FAST_KEY_WORDS[tok]
+    if len(tok) == 1 and tok.isalnum():
+        return tok
+    if tok.endswith("s") and tok[:-1] in _FAST_KEY_WORDS:
+        return _FAST_KEY_WORDS[tok[:-1]]
+    return None
+
+
+def _fast_key_rule(n):
+    """'aperta ESC', 'pressiona enter', 'tecla F11', 'aperta alt f4' -> acao local 'tecla' na hora."""
+    if not n:
+        return None
+    n = re.sub(r"[^a-z0-9 ]+$", "", str(n)).strip()
+    if not n:
+        return None
+    m = _FAST_KEY_RE.match(n)
+    if not m:
+        return None
+    alvo = m.group(1).strip()
+    alvo = re.sub(r"\b(?:pra mim|para mim|agora|por favor|ai|ae|entao|rapido|rapidinho)\b", " ", alvo)
+    alvo = " ".join(alvo.split()).strip()
+    if not alvo:
+        return None
+    if alvo in _FAST_KEY_WORDS:
+        return {"acao": "tecla", "tecla": _FAST_KEY_WORDS[alvo]}
+    toks = alvo.split()
+    keys = [_fast_key_word(t) for t in toks]
+    if all(k is not None for k in keys):
+        if len(keys) == 1:
+            return {"acao": "tecla", "tecla": keys[0]}
+        return {"acao": "tecla", "teclas": keys}
+    # tenta so a ultima palavra ("aperta o botao esc")
+    last = _fast_key_word(toks[-1])
+    if last:
+        return {"acao": "tecla", "tecla": last}
+    return None
+
+
 def _fast_local_candidate(n):
     """Pedido com cara de acao simples do PC (musica, abrir app/site, volume...) - pode ir pelo roteador local."""
     if not n:
@@ -4439,7 +4592,8 @@ def _fast_action_ok(a, n):
     perguntas/tarefas complexas e responder coisa fora do assunto)."""
     n = n or ""
     if a in ("tocar", "spotify"):
-        return bool(re.search(r"\b(toca|tocar|coloca|colocar|poe|bota|play|curte|curtir|spotify|musica|playlist)\b", n))
+        return bool(re.search(r"\b(toca|tocar|coloca|colocar|poe|bota|play|curte|curtir|spotify|musica|playlist|"
+                              r"continua|continuar|retoma|retomar|despausa|despausar)\b", n))
     if a in ("pausar", "proxima", "anterior"):
         return bool(re.search(r"\b(pausa|pausar|para|parar|proxima|proximo|anterior|volta|voltar|pula|pular)\b", n))
     if a in ("abrir_app", "fechar_app"):
@@ -4461,6 +4615,8 @@ def _fast_action_ok(a, n):
         return ("tela cheia" in n or "fullscreen" in n) and "jogo" not in n
     if a == "mensagem":
         return bool(re.search(r"\b(mensagem|whatsapp|telegram|discord)\b", n))
+    if a == "tecla":
+        return bool(re.search(r"\b(aperta|apertar|pressiona|pressionar|pressione|tecla|digita|aplica|manda)\b", n))
     return False
 
 
@@ -4621,6 +4777,24 @@ def run_local_action(act, command):
         args = act.get("args") if isinstance(act.get("args"), dict) else {}
         res = jarvis_tools.call_tool(nome, args)
         return res.get("detail") if res else None
+    if a == "tecla":
+        teclas = act.get("teclas")
+        tecla = str(act.get("tecla") or "").strip().lower()
+        try:
+            if isinstance(teclas, list) and teclas:
+                ok = pc.hotkey([str(t) for t in teclas])
+                nome = "+".join(str(t).upper() for t in teclas)
+            elif tecla:
+                ok = pc.press_key(tecla)
+                nome = tecla.upper()
+            else:
+                ok = False
+                nome = ""
+        except Exception as e:
+            log("tecla local falhou: %s" % e)
+            ok = False
+            nome = ""
+        return ("Pressionei %s, chefe." % nome) if ok else None
     if a in ("responder", "perguntar"):
         return str(act.get("texto") or "").strip() or None
     return None
@@ -6408,9 +6582,10 @@ class Engine:
         if (oc_primary_now() and CFG.get("local_actions_when_primary", True) and not confirmed
                 and self.job is None and CFG.get("local_llm_enabled", True)
                 and _fast_local_candidate(n_cmd)):
-            fast_act = _fast_rule_action(n_cmd)
+            fast_act = _fast_rule_action(n_cmd) or _fast_media_rule(n_cmd) or _fast_key_rule(n_cmd)
             if fast_act is not None:
-                log("Atalho local por regra: %s %s" % (fast_act.get("acao"), fast_act.get("nome") or ""))
+                log("Atalho local por regra: %s %s" % (fast_act.get("acao"),
+                                                       fast_act.get("nome") or fast_act.get("musica") or ""))
             else:
                 try:
                     fast_act = llm_route(command)

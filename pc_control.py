@@ -417,6 +417,11 @@ def _pick_audio_session(entries):
 def app_volume_get(name="spotify"):
     """Devolve {label, level (0-100), volume (0..1), mute, process, device} ou None se o app nao tem sessao."""
     label, entries = _app_audio_sessions(name)
+    for _ in range(3):
+        if entries:
+            break
+        time.sleep(0.3)
+        label, entries = _app_audio_sessions(name)
     ent = _pick_audio_session(entries)
     if ent is None:
         return None
@@ -437,6 +442,11 @@ def app_volume_set(name="spotify", level=None, delta=None, mute=None, toggle_mut
 
     level 0-100, delta em pontos percentuais, mute bool ou toggle_mute. Devolve o estado novo ou None."""
     label, entries = _app_audio_sessions(name)
+    for _ in range(3):
+        if entries:
+            break
+        time.sleep(0.3)
+        label, entries = _app_audio_sessions(name)
     if not entries:
         return None
     active_ent = _pick_audio_session(entries)

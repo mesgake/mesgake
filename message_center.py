@@ -246,7 +246,7 @@ def _read_whatsapp(browser, ctx):
     pg, opened = _open_page(browser, ctx, "web.whatsapp.com", "https://web.whatsapp.com/")
     if pg is None:
         return {"ok": False, "items": [], "error": "Nao consegui abrir o WhatsApp Web."}
-    if not _wait_js(pg, "() => !!document.querySelector('#pane-side')", 16 if opened else 5):
+    if not _wait_js(pg, "() => !!document.querySelector('#pane-side')", 18):
         body = ""
         try:
             body = (pg.evaluate("() => document.body ? document.body.innerText.slice(0, 400) : ''") or "").lower()
@@ -269,7 +269,7 @@ def _read_instagram(browser, ctx):
     pg, opened = _open_page(browser, ctx, "instagram.com/direct", "https://www.instagram.com/direct/inbox/")
     if pg is None:
         return {"ok": False, "items": [], "error": "Nao consegui abrir o Instagram Direct."}
-    ok = _wait_js(pg, "() => { const b = document.body ? document.body.innerText : ''; return /[Mm]ensagens|Messages/.test(b) && !document.querySelector('input[name=\"username\"]') && document.querySelectorAll('div[role=\"button\"]').length > 4; }", 18 if opened else 6)
+    ok = _wait_js(pg, "() => { const b = document.body ? document.body.innerText : ''; return /[Mm]ensagens|Messages/.test(b) && !document.querySelector('input[name=\"username\"]') && document.querySelectorAll('div[role=\"button\"]').length > 4; }", 16)
     if not ok:
         try:
             logged = pg.evaluate("() => !!document.querySelector('input[name=\"username\"]') || /Entrar no Instagram|Log in to Instagram/i.test(document.body ? document.body.innerText.slice(0, 3000) : '')")
@@ -292,7 +292,7 @@ def _read_discord(browser, ctx):
     pg, opened = _open_page(browser, ctx, "discord.com/channels/@me", "https://discord.com/channels/@me")
     if pg is None:
         return {"ok": False, "items": [], "servers": [], "error": "Nao consegui abrir o Discord."}
-    ok = _wait_js(pg, "() => document.querySelectorAll('a[href^=\"/channels/@me/\"]').length > 0 || document.querySelectorAll('[data-list-item-id^=\"guildsnav___\"]').length > 0", 20 if opened else 6)
+    ok = _wait_js(pg, "() => document.querySelectorAll('a[href^=\"/channels/@me/\"]').length > 0 || document.querySelectorAll('[data-list-item-id^=\"guildsnav___\"]').length > 0", 16)
     if not ok:
         try:
             logged = pg.evaluate("() => !!document.querySelector('input[name=\"email\"]') || /Entrar|Log In/i.test(document.body ? document.body.innerText.slice(0, 1500) : '')")
