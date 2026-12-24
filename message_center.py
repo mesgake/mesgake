@@ -71,7 +71,8 @@ def ensure_browser():
             if _cdp_ok():
                 return True, ""
         return False, ("O Opera GX esta aberto sem a porta de controle 9222. Feche-o e abra pelo "
-                       "abrir_navegador_jarvis.bat para eu conseguir ler as mensagens.")
+                       "atalho normal do Opera GX (Desktop/taskbar) ou pelo abrir_navegador_jarvis.bat "
+                       "para eu conseguir ler as mensagens.")
     exe = _opera_path()
     if not exe:
         return False, "Nao achei o Opera GX instalado para abrir o navegador das mensagens."
