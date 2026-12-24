@@ -1097,7 +1097,7 @@ def _local_app_volume(n):
     if app == "opera gx":
         app = "opera"
     words = n.split()
-    mute_re = r"\b(mudo|muta|mutar|mute|silencia|silenciar|silencie|sem som|tira o som|tirar o som|desmuta|desmutar|desilencia|desilenciar|tira o mudo|tirar o mudo|volta o som|voltar o som|liga o som|reativa)\b"
+    mute_re = r"\b(mudo|muta|mutar|mute|silencia|silenciar|silencie|sem som|tira o som|tirar o som|desliga o som|desligar o som|desliga o audio|desligar o audio|corta o som|cortar o som|desmuta|desmutar|desilencia|desilenciar|tira o mudo|tirar o mudo|volta o som|voltar o som|liga o som|reativa)\b"
     unmute_re = r"\b(desmuta|desmutar|desilencia|desilenciar|tira o mudo|tirar o mudo|sem mudo|volta o som|voltar o som|liga o som|reativa)\b"
     has_mute_word = bool(re.search(mute_re, n))
     has_vol = bool(re.search(r"\b(volume|som)\b", n))
@@ -1197,7 +1197,7 @@ def _local_system_volume(n):
     except Exception as e:
         debug("pc_control indisponivel para volume do Windows: %s" % e)
         return None
-    mute_re = r"\b(mudo|muta|mutar|mute|silencia|silenciar|silencie|sem som|tira o som|tirar o som|desmuta|desmutar|desilencia|desilenciar|tira o mudo|tirar o mudo|volta o som|voltar o som|liga o som|reativa)\b"
+    mute_re = r"\b(mudo|muta|mutar|mute|silencia|silenciar|silencie|sem som|tira o som|tirar o som|desliga o som|desligar o som|desliga o audio|desligar o audio|corta o som|cortar o som|desmuta|desmutar|desilencia|desilenciar|tira o mudo|tirar o mudo|volta o som|voltar o som|liga o som|reativa)\b"
     unmute_re = r"\b(desmuta|desmutar|desilencia|desilenciar|tira o mudo|tirar o mudo|sem mudo|volta o som|voltar o som|liga o som|reativa)\b"
     mute_m = re.search(mute_re, n)
     up = bool(re.search(r"\b(aumenta|aumentar|sobe|subir|eleva|elevar)\b", n))
@@ -4418,7 +4418,7 @@ _FAST_LOCAL_BLOCK_RE = re.compile(
     r"responde|responder|significa|porque|por que|como|quando|qual|quais|quem|onde|quanto)\b")
 _FAST_LOCAL_ACTIONS = {"tocar", "spotify", "pausar", "proxima", "anterior", "abrir_app", "fechar_app",
                        "pesquisar", "tela_cheia_video", "navegador", "volume", "volume_app", "sequencia", "mensagem",
-                       "mover_monitor", "tecla"}
+                       "mover_monitor", "tecla", "desligar_pc", "reiniciar_pc", "cancelar_desligamento"}
 
 
 _FAST_OPEN_RE = re.compile(
@@ -4457,7 +4457,12 @@ def _parse_rule_part(part):
         return "abrir_app", _clean_target(m.group(2))
     m = _FAST_CLOSE_RE.match(p)
     if m:
-        return "fechar_app", _clean_target(m.group(2))
+        alvo = _clean_target(m.group(2))
+        if alvo in ("pc", "computador", "windows", "maquina", "note", "notebook", "tudo", "sistema"):
+            return None  # energia: quem cuida e _fast_power_rule
+        if re.search(r"\b(som|volume|musica|audio|mudo|wifi|internet|rede|bluetooth|tela|monitor|mic|microfone|fone|alarme|timer)\b", alvo):
+            return None  # volume/rede/tela etc: nao e fechar app
+        return "fechar_app", alvo
     return None
 
 
@@ -4506,6 +4511,12 @@ def _fast_media_rule(n):
     n = re.sub(r"[^a-z0-9 ]+$", "", str(n)).strip()
     if not n:
         return None
+    # tela cheia / monitor / video NAO sao pedido de musica
+    if re.search(r"\b(tela cheia|fullscreen|full screen|monitor|monitores)\b", n):
+        return None
+    if re.search(r"\b(video|videos|filme|filmes|serie|series|episodio|episodios|anime|desenho)\b", n) and \
+            not re.search(r"\b(musica|som|spotify|playlist|curtidas|rock|funk|pagode|sertanejo|rap|pop)\b", n):
+        return None
     if n in ("pausa", "pausar", "pause", "pausa a musica", "pausa musica", "pausar a musica", "pausar musica",
              "para a musica", "parar a musica", "pausa o som", "pausa o spotify", "pausa isso"):
         return {"acao": "pausar"}
@@ -4534,7 +4545,7 @@ def _fast_media_rule(n):
 
 
 _FAST_KEY_WORDS = {
-    "esc": "esc", "escape": "esc", "escapar": "esc",
+    "esc": "esc", "escape": "esc", "escapar": "esc", "eski": "esc", "esqui": "esc", "esq": "esc", "esque": "esc",
     "enter": "enter", "entrar": "enter", "return": "enter",
     "tab": "tab", "espaco": "space", "space": "space", "barra de espaco": "space",
     "backspace": "backspace", "apagar": "backspace", "delete": "delete", "del": "delete",
@@ -4599,6 +4610,104 @@ def _fast_key_rule(n):
     return None
 
 
+def _fast_screen_rule(n):
+    """'coloca o video em tela cheia', 'deixa o video em fullscreen' -> tela_cheia_video."""
+    if not n or not re.search(r"\b(tela cheia|fullscreen|full screen)\b", n):
+        return None
+    if re.search(r"\b(jogo|jogos|game)\b", n) or re.search(r"\b(monitor|monitores)\b", n):
+        return None
+    if not re.search(r"\b(coloca|colocar|deixa|deixar|deixe|poe|por|bota|botar|maximiza|maximizar|ativa|ativar|"
+                      r"liga|ligar|aplica|aplicar|manda|mandar|abre|abrir|entra|entrar|quero|vai|video)\b", n):
+        return None
+    return {"acao": "tela_cheia_video"}
+
+
+_FAST_MOVE_MON_RE = re.compile(
+    r"^(?:(?:jarvis|ei|oi|por favor|pode|da pra)[, ]+)*"
+    r"(?:(?:eu\s+)?(?:quero|queria|preciso|pode)\s+)?"
+    r"(?:coloca|colocar|poe|por|bota|botar|manda|mandar|passa|passar|leva|levar|joga|jogar|move|mover|deixa|deixar|traz|trazer)\s+"
+    r"(.+?)\s+(?:no|na|para o|para a|para|pro|pra|ao|em)\s+(.+)$")
+_FAST_PLAY_MON_RE = re.compile(
+    r"^(?:(?:jarvis|ei|oi|por favor|pode|da pra)[, ]+)*"
+    r"(?:(?:eu\s+)?(?:quero|queria|pode)\s+)?"
+    r"(?:toca|tocar|play|curte|curtir)\s+(.+?)\s+(?:no|na|para o|para a|para|pro|pra|ao|em)\s+(.+)$")
+
+
+def _split_monitor(raw):
+    mon = str(raw or "").strip()
+    full = False
+    if re.search(r"\b(?:em\s+)?tela cheia\b|\bfullscreen\b", mon):
+        full = True
+        mon = re.sub(r"\b(?:em\s+)?tela cheia\b|\bfullscreen\b", " ", mon).strip()
+    mon = re.sub(r"^(?:(?:o|a|no|na|meu|minha)\s+)+", "", mon).strip()
+    mon = re.sub(r"\s+(?:do|da)\s+.*$", "", mon).strip()
+    mon = " ".join(mon.split())
+    if mon in ("2", "monitor 2", "tela 2"):
+        mon = "segundo monitor"
+    elif mon in ("1", "monitor 1", "tela 1"):
+        mon = "monitor principal"
+    return mon, full
+
+
+def _fast_monitor_rule(n):
+    """Move janela para outro monitor: 'coloca o Spotify no segundo monitor', 'toca Black to Black no segundo monitor'..."""
+    if not n or not re.search(r"\b(monitor|monitores)\b", n):
+        return None
+    n = re.sub(r"[^a-z0-9 ]+$", "", str(n)).strip()
+    m = _FAST_MOVE_MON_RE.match(n)
+    if m:
+        app = _clean_target(m.group(1))
+        mon, full = _split_monitor(m.group(2))
+        if not app or app in ("video", "videos", "isso", "ele", "tela", "musica", "som") or not mon:
+            return None
+        acts = [{"acao": "mover_monitor", "nome": app, "monitor": mon}]
+        if full:
+            acts.append({"acao": "tela_cheia_video"})
+        return acts[0] if len(acts) == 1 else {"acao": "sequencia", "acoes": acts}
+    m2 = _FAST_PLAY_MON_RE.match(n)
+    if m2:
+        q = _clean_target(m2.group(1))
+        mon, full = _split_monitor(m2.group(2))
+        if not q or not mon:
+            return None
+        if q in ("spotify", "musica", "som"):
+            acts = [{"acao": "mover_monitor", "nome": "spotify", "monitor": mon}]
+        else:
+            acts = [{"acao": "tocar", "musica": q}, {"acao": "mover_monitor", "nome": "spotify", "monitor": mon}]
+        if full:
+            acts.append({"acao": "tela_cheia_video"})
+        return {"acao": "sequencia", "acoes": acts}
+    return None
+
+
+_POWER_WORDS = r"(?:pc|computador|windows|maquina|note|notebook)"
+_FAST_POWER_OFF_RE = re.compile(
+    r"(?:\b(?:desliga|desligar|desligue|desligando|shutdown|encerra|encerrar|encerre|deliga)\b.*\b" + _POWER_WORDS + r"\b)"
+    r"|(?:\b" + _POWER_WORDS + r"\b.*\b(?:desliga|desligar|desligue|shutdown)\b)")
+_FAST_POWER_RESTART_RE = re.compile(
+    r"(?:\b(?:reinicia|reiniciar|reinicie|restart|reboot)\b.*\b" + _POWER_WORDS + r"\b)"
+    r"|(?:\b" + _POWER_WORDS + r"\b.*\b(?:reinicia|reiniciar|reinicie|restart|reboot)\b)")
+_FAST_POWER_CANCEL_RE = re.compile(
+    r"(?:\b(?:cancela|cancelar|cancele|aborta|abortar|aborte)\b.*\b(?:desligamento|shutdown)\b)"
+    r"|(?:\b(?:desligamento|shutdown)\b.*\b(?:cancela|cancelar|cancele|aborta|abortar|aborte)\b)")
+
+
+def _fast_power_rule(n):
+    """'desliga o PC', 'reinicia o computador', 'cancela o desligamento' -> acoes locais de energia."""
+    if not n:
+        return None
+    # "desliga o som do pc", "desliga a tela/monitor", "desliga o wifi"... NAO sao desligar o PC
+    if re.search(r"\b(som|volume|musica|audio|mudo|monitor|tela|wifi|internet|rede|bluetooth|fone|microfone|mic|alarme|timer)\b", n):
+        return None
+    if _FAST_POWER_CANCEL_RE.search(n):
+        return {"acao": "cancelar_desligamento"}
+    if _FAST_POWER_RESTART_RE.search(n):
+        return {"acao": "reiniciar_pc"}
+    if _FAST_POWER_OFF_RE.search(n):
+        return {"acao": "desligar_pc"}
+    return None
+
+
 def _fast_local_candidate(n):
     """Pedido com cara de acao simples do PC (musica, abrir app/site, volume...) - pode ir pelo roteador local."""
     if not n:
@@ -4626,7 +4735,8 @@ def _fast_action_ok(a, n):
         return bool(re.search(r"\b(pesquis\w*|procur\w*|busc\w*)\b", n))
     if a == "mover_monitor":
         return "monitor" in n and bool(re.search(
-            r"\b(coloca|colocar|move|mover|manda|mandar|passa|passar|leva|levar|joga|jogar|deixa|deixar|deixe|poe|bota)\b", n))
+            r"\b(coloca|colocar|move|mover|manda|mandar|passa|passar|leva|levar|joga|jogar|deixa|deixar|deixe|poe|bota|"
+            r"toca|tocar|play)\b", n))
     if a == "volume":
         return bool(re.search(r"\b(volume|mudo|muta|mutar|silencia|silenciar)\b", n))
     if a == "volume_app":
@@ -4638,6 +4748,11 @@ def _fast_action_ok(a, n):
         return bool(re.search(r"\b(mensagem|whatsapp|telegram|discord)\b", n))
     if a == "tecla":
         return bool(re.search(r"\b(aperta|apertar|pressiona|pressionar|pressione|tecla|digita|aplica|manda)\b", n))
+    if a in ("desligar_pc", "reiniciar_pc"):
+        return (bool(re.search(r"\b(desliga|desligar|desligue|shutdown|reinicia|reiniciar|reinicie|restart|reboot|encerra|encerrar|encerre)\b", n))
+                and bool(re.search(r"\b(pc|computador|windows|maquina|note|notebook)\b", n)))
+    if a == "cancelar_desligamento":
+        return bool(re.search(r"\b(cancela|cancelar|cancele|aborta|abortar|aborte)\b", n))
     return False
 
 
@@ -4798,6 +4913,23 @@ def run_local_action(act, command):
         args = act.get("args") if isinstance(act.get("args"), dict) else {}
         res = jarvis_tools.call_tool(nome, args)
         return res.get("detail") if res else None
+    if a in ("desligar_pc", "reiniciar_pc"):
+        flag = "/s" if a == "desligar_pc" else "/r"
+        try:
+            subprocess.Popen(["shutdown", flag, "/t", "10"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            return ("Desligando o PC em 10 segundos, chefe." if a == "desligar_pc"
+                    else "Reiniciando o PC em 10 segundos, chefe.")
+        except Exception as e:
+            log("comando de energia falhou: %s" % e)
+            return None
+    if a == "cancelar_desligamento":
+        try:
+            subprocess.run(["shutdown", "/a"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=8)
+        except Exception as e:
+            log("cancelar desligamento falhou: %s" % e)
+        return "Desligamento cancelado, chefe."
     if a == "tecla":
         teclas = act.get("teclas")
         tecla = str(act.get("tecla") or "").strip().lower()
@@ -6511,7 +6643,9 @@ class Engine:
                     self.follow_until = time.time() + 5
                     return None
         if _AGENT_MODE_ACTIVE:
-            # modo agente = foco total no dialogo: nada de atalho local; tudo vai para o OpenCode com pesquisa profunda
+            # modo agente = foco total no dialogo; mas controles simples do PC (volume, mensagens, horas,
+            # abrir/fechar app, musica, tecla, mover monitor, tela cheia, energia) funcionam locais na hora.
+            # O resto continua indo para o OpenCode com pesquisa profunda.
             if _is_cancel_command(n_cmd):
                 _cancel_current_task("comando de voz")
                 try:
@@ -6522,6 +6656,39 @@ class Engine:
                 speak("Cancelado, chefe.")
                 self.follow_until = time.time() + float(CFG.get("agent_followup_seconds", 45))
                 return None
+            _af_follow = time.time() + float(CFG.get("agent_followup_seconds", 45))
+            # no modo agente, ESC e a tecla de sair: "aperta ESC" pelo celular/voz desativa o modo agente
+            _af_key = _fast_key_rule(n_cmd)
+            if _af_key and _af_key.get("tecla") == "esc":
+                _exit_agent_mode()
+                speak("Modo agente desativado, chefe. Voltando ao normal.")
+                self.follow_until = 0.0
+                return None
+            _af_ctrl = None
+            try:
+                _af_ctrl = local_control_only(command, now)
+            except Exception as e:
+                debug("Modo agente local_control_only: %s" % e)
+            if _af_ctrl is not None and _af_ctrl[0] and _af_ctrl[1] in (None, "morning"):
+                remember_turn(command, _af_ctrl[0])
+                speak(_af_ctrl[0])
+                self.follow_until = _af_follow
+                return None
+            _af_act = (_fast_power_rule(n_cmd) or _fast_monitor_rule(n_cmd) or _fast_screen_rule(n_cmd)
+                       or _fast_rule_action(n_cmd) or _fast_media_rule(n_cmd) or _fast_key_rule(n_cmd))
+            if _af_act is not None and _is_fast_local_action(_af_act, n_cmd):
+                log("Modo agente: acao local %s" % _af_act.get("acao"))
+                try:
+                    _af_ans = run_local_action(_af_act, command)
+                except Exception as e:
+                    log("Modo agente: acao local falhou: %s" % e)
+                    _af_ans = None
+                _af_bad = normalize(_af_ans or "")
+                if _af_ans and not _af_bad.startswith(("nao achei", "nao consegui", "desculpe")):
+                    remember_turn(command, _af_ans)
+                    speak(_af_ans)
+                    self.follow_until = _af_follow
+                    return None
             return self._agent_submit(command, source, n_cmd)
         # frase com varias missoes: executa cada parte em ordem
         partes = split_compound(command) if (CFG.get("local_llm_enabled", True) and not confirmed and not oc_primary_now()) else []
@@ -6603,7 +6770,8 @@ class Engine:
         if (oc_primary_now() and CFG.get("local_actions_when_primary", True) and not confirmed
                 and self.job is None and CFG.get("local_llm_enabled", True)
                 and _fast_local_candidate(n_cmd)):
-            fast_act = _fast_rule_action(n_cmd) or _fast_media_rule(n_cmd) or _fast_key_rule(n_cmd)
+            fast_act = (_fast_power_rule(n_cmd) or _fast_monitor_rule(n_cmd) or _fast_screen_rule(n_cmd)
+                        or _fast_rule_action(n_cmd) or _fast_media_rule(n_cmd) or _fast_key_rule(n_cmd))
             if fast_act is not None:
                 log("Atalho local por regra: %s %s" % (fast_act.get("acao"),
                                                        fast_act.get("nome") or fast_act.get("musica") or ""))
