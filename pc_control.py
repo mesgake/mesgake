@@ -333,43 +333,94 @@ def _app_audio_key(name):
     return q
 
 
+def _all_app_audio_entries():
+    """Sessoes de audio de TODOS os dispositivos de saida ativos (o Spotify pode estar em um que nao e o padrao)."""
+    from pycaw.pycaw import AudioUtilities, IAudioSessionControl2, AudioSession, AudioDeviceState
+    entries = []
+    default_id = ""
+    try:
+        spk = AudioUtilities.GetSpeakers()
+        default_id = str(getattr(spk, "id", "") or "")
+    except Exception:
+        pass
+    try:
+        devs = AudioUtilities.GetAllDevices()
+    except Exception:
+        devs = []
+    for dev in devs:
+        try:
+            did = str(getattr(dev, "id", "") or "")
+            if not did.lower().startswith("{0.0.0."):
+                continue  # so render (saida)
+            if getattr(dev, "state", None) != AudioDeviceState.Active:
+                continue
+            mgr = dev.AudioSessionManager
+            enum = mgr.GetSessionEnumerator()
+            count = int(enum.GetCount())
+            for i in range(count):
+                ctl = enum.GetSession(i)
+                if ctl is None:
+                    continue
+                ctl2 = ctl.QueryInterface(IAudioSessionControl2)
+                if ctl2 is None:
+                    continue
+                sess = AudioSession(ctl2)
+                entries.append({"sess": sess, "device": str(getattr(dev, "FriendlyName", "") or ""),
+                                "device_id": did, "is_default": did == default_id})
+        except Exception:
+            continue
+    return entries
+
+
 def _app_audio_sessions(name):
-    """Lista as sessoes de audio do app (ex.: Spotify.exe), sem tocar em outras."""
+    """Lista as sessoes de audio do app (ex.: Spotify.exe) em todos os dispositivos de saida ativos."""
     label, exes = _APP_AUDIO_LABELS.get(_app_audio_key(name), ((name or "").strip().title() or "App", ("%s.exe" % _app_audio_key(name),)))
     try:
-        from pycaw.pycaw import AudioUtilities
+        entries = _all_app_audio_entries()
     except Exception as e:
-        raise RuntimeError("pycaw indisponivel: %s" % e)
-    out = []
-    for sess in AudioUtilities.GetAllSessions():
+        entries = []
         try:
-            proc = sess.Process
+            from pycaw.pycaw import AudioUtilities
+            for sess in AudioUtilities.GetAllSessions():
+                entries.append({"sess": sess, "device": "", "device_id": "", "is_default": True})
+        except Exception:
+            raise RuntimeError("pycaw indisponivel: %s" % e)
+    out = []
+    for ent in entries:
+        try:
+            proc = ent["sess"].Process
             if proc is None:
                 continue
             nm = (proc.name() or "").lower()
             if any(ex == nm or ex in nm for ex in exes):
-                out.append(sess)
+                out.append(ent)
         except Exception:
             continue
     return label, out
 
 
-def _pick_audio_session(sessions):
-    for sess in sessions:
+def _pick_audio_session(entries):
+    """Prefere a sessao ativa (tocando); no empate, a do dispositivo padrao."""
+    if not entries:
+        return None
+
+    def _rank(ent):
         try:
-            if int(getattr(sess, "State", 0) or 0) == 1:
-                return sess
+            state = int(getattr(ent["sess"], "State", 0) or 0)
         except Exception:
-            pass
-    return sessions[0] if sessions else None
+            state = 0
+        return (1 if state == 1 else 0, 1 if ent.get("is_default") else 0)
+
+    return max(entries, key=_rank)
 
 
 def app_volume_get(name="spotify"):
-    """Devolve {label, level (0-100), volume (0..1), mute, process} ou None se o app nao tem sessao."""
-    label, sessions = _app_audio_sessions(name)
-    sess = _pick_audio_session(sessions)
-    if sess is None:
+    """Devolve {label, level (0-100), volume (0..1), mute, process, device} ou None se o app nao tem sessao."""
+    label, entries = _app_audio_sessions(name)
+    ent = _pick_audio_session(entries)
+    if ent is None:
         return None
+    sess = ent["sess"]
     sv = sess.SimpleAudioVolume
     vol = max(0.0, min(1.0, float(sv.GetMasterVolume())))
     try:
@@ -377,18 +428,19 @@ def app_volume_get(name="spotify"):
     except Exception:
         proc_name = ""
     return {"app": name, "label": label, "level": int(round(vol * 100)), "volume": vol,
-            "mute": bool(sv.GetMute()), "process": proc_name, "sessions": len(sessions)}
+            "mute": bool(sv.GetMute()), "process": proc_name, "sessions": len(entries),
+            "device": ent.get("device", "")}
 
 
 def app_volume_set(name="spotify", level=None, delta=None, mute=None, toggle_mute=False):
-    """Ajusta SO o volume do app. level 0-100, delta em pontos percentuais, mute bool ou toggle_mute.
+    """Ajusta SO o volume do app, em qualquer dispositivo de saida em que ele esteja tocando.
 
-    Devolve o estado novo (como app_volume_get) ou None se o app nao estiver com sessao de audio."""
-    label, sessions = _app_audio_sessions(name)
-    if not sessions:
+    level 0-100, delta em pontos percentuais, mute bool ou toggle_mute. Devolve o estado novo ou None."""
+    label, entries = _app_audio_sessions(name)
+    if not entries:
         return None
-    active = _pick_audio_session(sessions)
-    sv_active = active.SimpleAudioVolume
+    active_ent = _pick_audio_session(entries)
+    sv_active = active_ent["sess"].SimpleAudioVolume
     cur = max(0.0, min(1.0, float(sv_active.GetMasterVolume())))
     want_vol = (level is not None) or (delta is not None)
     want_mute = (mute is not None) or bool(toggle_mute)
@@ -399,20 +451,24 @@ def app_volume_set(name="spotify", level=None, delta=None, mute=None, toggle_mut
             new_vol = max(0.0, min(1.0, float(level) / 100.0))
         else:
             new_vol = max(0.0, min(1.0, cur + float(delta) / 100.0))
-        for sess in sessions:
+        for ent in entries:
             try:
-                sess.SimpleAudioVolume.SetMasterVolume(float(new_vol), None)
+                sv = ent["sess"].SimpleAudioVolume
+                sv.SetMasterVolume(float(new_vol), None)
                 if new_vol > 0.0:
-                    sess.SimpleAudioVolume.SetMute(0, None)
+                    sv.SetMute(0, None)
             except Exception:
                 pass
     if want_mute:
-        # se acabou de mudar o volume, o estado de mute pode ter sido limpo acima
-        cur_mute = False if (want_vol and level is not None and float(level) > 0) else bool(sv_active.GetMute())
+        # le o mute atual da sessao ativa depois de um eventual ajuste de volume acima
+        try:
+            cur_mute = bool(sv_active.GetMute())
+        except Exception:
+            cur_mute = False
         new_mute = (not cur_mute) if toggle_mute else bool(mute)
-        for sess in sessions:
+        for ent in entries:
             try:
-                sess.SimpleAudioVolume.SetMute(1 if new_mute else 0, None)
+                ent["sess"].SimpleAudioVolume.SetMute(1 if new_mute else 0, None)
             except Exception:
                 pass
     return app_volume_get(name)
