@@ -37,6 +37,7 @@ PY = os.path.join(BASE, ".venv", "Scripts", "python.exe")
 if not os.path.exists(PY):
     PY = sys.executable
 JARVIS = os.path.join(BASE, "jarvis.py")
+STANDBY_SERVER = os.path.join(BASE, "phone_standby.py")
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 BELOW_NORMAL_PRIORITY_CLASS = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000)
 
@@ -57,6 +58,11 @@ NON_GAME_EXE = {
     "nvidia overlay.exe", "nvidia broadcast.exe", "nvidia app.exe", "wallpaper64.exe", "wallpaper32.exe",
     "wallpaperui.exe", "wallpaper32.exe",
     "everything.exe", "taskmgr.exe", "mmc.exe", "regedit.exe",
+    # launchers/handlers/estudio que NAO sao o jogo em si (ficam abertos em segundo plano depois de fechar)
+    "fortnitelauncher.exe", "epicgameslauncher.exe", "epicwebhelper.exe",
+    "robloxplayerlauncher.exe", "robloxcrashhandler.exe", "robloxstudiobeta.exe", "robloxstudio.exe",
+    "steam.exe", "steamwebhelper.exe", "battle.net.exe", "riotclient.exe", "riotclientservices.exe",
+    "ubisoftconnect.exe", "upc.exe", "eadesktop.exe", "goggalaxy.exe",
 }
 
 # Padroes (substring do nome do .exe) de jogos/emuladores conhecidos: pausa mesmo em janela
@@ -202,32 +208,41 @@ def _fullscreen_game_window(cfg):
     return found[0] if found else None
 
 
-def _has_visible_window(pid):
-    found = [False]
+def _window_state(pid):
+    """Janela do processo: 'visible' (aberta na tela), 'iconic' (minimizada) ou 'none' (sem janela).
+    Processo que ficou vivo em segundo plano depois de fechar a janela (ex.: Roblox) da 'none'."""
+    state = {"v": "none"}
 
     def _cb(hwnd, _lparam):
         try:
             p = wintypes.DWORD()
             _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(p))
-            if p.value == pid and _user32.IsWindowVisible(hwnd) and not _user32.IsIconic(hwnd):
-                r = wintypes.RECT()
-                if _user32.GetWindowRect(hwnd, ctypes.byref(r)):
-                    if (r.right - r.left) >= 200 and (r.bottom - r.top) >= 150:
-                        found[0] = True
-                        return False
+            if p.value != pid or not _user32.IsWindowVisible(hwnd):
+                return True
+            r = wintypes.RECT()
+            if not _user32.GetWindowRect(hwnd, ctypes.byref(r)):
+                return True
+            if (r.right - r.left) < 200 or (r.bottom - r.top) < 150:
+                return True
+            if _user32.IsIconic(hwnd):
+                if state["v"] == "none":
+                    state["v"] = "iconic"
+                return True
+            state["v"] = "visible"
+            return False
         except Exception:
-            pass
-        return True
+            return True
 
     try:
         _user32.EnumWindows(_WNDENUMPROC(_cb), 0)
     except Exception:
         pass
-    return found[0]
+    return state["v"]
 
 
 def _windowed_known_game(cfg):
-    """Jogo/emulador conhecido com janela aberta (janela ou tela cheia)."""
+    """Jogo/emulador conhecido com janela aberta (normal, tela cheia ou minimizada).
+    Ignora launchers e processos que continuam vivos sem janela depois de fechar o jogo."""
     if psutil is None or _user32 is None:
         return None
     hints, exclude = _cfg_lists(cfg)
@@ -238,7 +253,7 @@ def _windowed_known_game(cfg):
                 continue
             if any(h in name for h in hints):
                 pid = p.info["pid"]
-                if _has_visible_window(pid):
+                if _window_state(pid) != "none":
                     return (pid, name, "")
     except Exception:
         pass
@@ -249,10 +264,16 @@ _active_game = {"pid": None, "name": None}
 
 
 def game_running(cfg):
-    """Retorna descricao do jogo ativo (ou None). Mantem o modo jogo enquanto o processo detectado viver (alt-tab nao reativa)."""
+    """Retorna descricao do jogo ativo (ou None). Mantem o modo jogo enquanto o processo detectado
+    viver E ainda tiver janela (minimizada conta; janela fechada com processo pendurado encerra)."""
     if _active_game["pid"]:
-        if _pid_alive(_active_game["pid"], _active_game["name"]):
-            return "%s (pid %d)" % (_active_game["name"], _active_game["pid"])
+        pid0, name0 = _active_game["pid"], _active_game["name"]
+        if _pid_alive(pid0, name0) and _window_state(pid0) != "none":
+            return "%s (pid %d)" % (name0, pid0)
+        try:
+            slog("jogo %s (pid %s) fechou a janela/encerrou; saindo do modo jogo" % (name0, pid0))
+        except Exception:
+            pass
         _active_game["pid"] = None
         _active_game["name"] = None
     info = _fullscreen_game_window(cfg) or _windowed_known_game(cfg)
@@ -362,6 +383,57 @@ def stop_jarvis_tree(proc):
             pass
 
 
+_standby_proc = {"proc": None}
+
+
+def start_standby_server():
+    """Sobe a pagina de espera (modo gamer) na porta do celular para o link fixo nao dar tela branca / 502."""
+    cfg = read_config()
+    if not cfg.get("phone_enabled", True):
+        return
+    p = _standby_proc.get("proc")
+    if p is not None and p.poll() is None:
+        return
+    if not os.path.exists(STANDBY_SERVER):
+        return
+    try:
+        p = subprocess.Popen([PY, STANDBY_SERVER], cwd=BASE, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             creationflags=CREATE_NO_WINDOW)
+        _standby_proc["proc"] = p
+        slog("pagina de espera do celular ativa (pid=%d) durante o modo jogo" % p.pid)
+    except Exception as e:
+        slog("falha ao subir pagina de espera do celular: %s" % e)
+
+
+def stop_standby_server():
+    """Encerra a pagina de espera para o Jarvis voltar a usar a porta do celular."""
+    p = _standby_proc.get("proc")
+    _standby_proc["proc"] = None
+    if p is not None and p.poll() is None:
+        try:
+            p.terminate()
+            p.wait(timeout=2)
+        except Exception:
+            try:
+                subprocess.run(["taskkill", "/F", "/PID", str(p.pid)], stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW, timeout=6)
+            except Exception:
+                pass
+    try:
+        for q in psutil.process_iter(["pid", "name", "cmdline"]):
+            try:
+                nm = (q.info.get("name") or "").lower()
+                cmd = " ".join(q.info.get("cmdline") or [])
+                if nm in ("python.exe", "pythonw.exe") and "phone_standby.py" in cmd:
+                    q.kill()
+            except Exception:
+                pass
+    except Exception:
+        pass
+    time.sleep(0.35)
+
+
 def main():
     starts = []
     while True:
@@ -379,6 +451,7 @@ def main():
             g = game_running(cfg)
             if g:
                 slog("modo jogo ativo (%s); Jarvis pausado (0 GPU/CPU)" % g)
+                start_standby_server()
                 while True:
                     time.sleep(poll)
                     cfg = read_config()
@@ -388,8 +461,10 @@ def main():
                     if not game_running(cfg):
                         slog("jogo encerrado; retomando Jarvis")
                         break
+                stop_standby_server()
                 continue
 
+        stop_standby_server()
         t0 = time.time()
         err = open(ERR_LOG, "a", encoding="utf-8", errors="replace")
         err.write("\n--- inicio %s ---\n" % datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
@@ -438,6 +513,7 @@ def main():
         elapsed = time.time() - t0
         if paused_for_game:
             slog("jarvis.py pausado para jogo (codigo=%s, durou %.1fs); aguardando o jogo fechar" % (code, elapsed))
+            start_standby_server()
             continue
         if os.path.exists(MANUAL_FLAG):
             slog("jarvis.py terminou (codigo=%s, durou %.1fs); modo gamer manual ativo, supervisor encerrando" % (code, elapsed))
