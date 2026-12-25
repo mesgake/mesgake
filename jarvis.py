@@ -419,14 +419,71 @@ _CHAT_SILENT = [0]         # >0 enquanto processa pedido do chat (responde so em
 _ENGINE = [None]           # instancia do Engine, para o botao/UDP cancelar tambem a fila
 
 
+_CANCEL_TASK_WORD_RE = re.compile(
+    r"\b(missao|missoes|tarefa|tarefas|pesquisa|pesquisas|trabalho|trabalhos|processo|processos|comando|comandos|"
+    r"agente|opencode|open code|coisa|coisas|tudo|isso)\b")
+_CANCEL_TASK_NEAR_RE = re.compile(
+    r"\b(cancela\w*|aborta\w*|interrompe\w*|para|parar|pare)\b(?:\s+\w+){0,4}\s+"
+    r"\b(missao|missoes|tarefa|tarefas|pesquisa|pesquisas|trabalho|trabalhos|processo|processos|comando|comandos|"
+    r"agente|opencode|open code|coisa|coisas|tudo|isso)\b")
+_CANCEL_PROTECT_RE = re.compile(
+    r"\b(musica|musicas|som|audio|spotify|video|videos|filme|filmes|serie|series|episodio|episodios|anime|animes|"
+    r"playlist|playlists|faixa|faixas|download|downloads|baixar|baixamento|instalacao|instalar|desligamento|shutdown|"
+    r"timer|alarme|lembrete|gravacao|chamada|ligacao|wifi|rede|bluetooth|bluetooh|tela|monitor|monitores|jogo|jogos|"
+    r"partida|fila|impressao|radio|podcast|navegador|opera|janela|app|aplicativo|programa|tocar|play|pausar)\b")
+_CANCEL_EXPLICIT_RE = re.compile(
+    r"\b(cancela|cancelar|cancele|cancelem|cancelando|aborta|abortar|aborte|abortando|interrompe|interromper|"
+    r"interrompa|interrompendo)\b")
+_CANCEL_PARA_IMPERATIVE_RE = re.compile(
+    r"\b(para|pare|parar)\s+(tudo|tudo isso|isso|isso ai|ai|de fazer|de pesquisar|de procurar|de buscar|de trabalhar|"
+    r"de executar|de rodar|de continuar|de mexer|de pensar|com isso|com isso tudo|a missao|a tarefa|a pesquisa|"
+    r"o trabalho|o processo|o comando)\b")
+_CANCEL_NEG_RE = re.compile(
+    r"\b(nao|nem|nunca|sem)\s+(cancela|cancelar|cancele|cancelando|aborta|abortar|aborte|interrompe|interromper|"
+    r"interrompa|para|pare|parar)\b")
+_CANCEL_POWER_RE = re.compile(
+    r"(?:\b(desliga|desligar|desligue|shutdown|reinicia|reiniciar|reinicie|restart|reboot)\b.*"
+    r"\b(pc|computador|windows|maquina|note|notebook)\b)"
+    r"|(?:\b(pc|computador|windows|maquina|note|notebook)\b.*"
+    r"\b(desliga|desligar|desligue|shutdown|reinicia|reiniciar|reinicie|restart|reboot)\b)")
+
+
 def _is_cancel_command(n):
-    """True se o texto normalizado pede para cancelar/interromper a tarefa atual."""
-    return bool(
-        n in ("cancela", "cancelar", "parar", "pare", "aborta", "abortar", "interrompe", "interromper",
-              "cancelar tudo", "cancela tudo", "parar tudo", "para tudo", "aborta tudo", "abortar tudo",
-              "para de pensar", "pare de pensar")
-        or re.search(r"\b(cancela|cancelar|aborta|abortar|interrompe|interromper|para|parar|pare)\b"
-                     r"(?:\s+\w+){0,4}\s*\b(tarefas?|comandos?|trabalhos?|processos?|isso|tudo|opencode|open code|agente|coisas?)\b", n))
+    """True se o texto normalizado pede para cancelar/interromper a tarefa atual.
+
+    Tolera a gordura do Whisper ("cancelando senhor cancela a missao",
+    "pesquisar velho olha isso aqui que devagar cancela", "para de fazer tudo..."),
+    mas NAO confunde com midia/download/desligamento ("para a musica", "cancela o download",
+    "cancela o desligamento") nem com negacao ("nao cancela")."""
+    n = " ".join(str(n or "").split())
+    if not n:
+        return False
+    words = n.split()
+    if len(words) > 16:
+        return False
+    if _CANCEL_NEG_RE.search(n):
+        return False
+    if _CANCEL_POWER_RE.search(n):
+        return False
+    if _CANCEL_TASK_NEAR_RE.search(n):
+        return True
+    if _CANCEL_PARA_IMPERATIVE_RE.search(n):
+        return True
+    if re.fullmatch(r"(para|pare|parar)( ai)?", n):
+        return True
+    task_obj = bool(_CANCEL_TASK_WORD_RE.search(n))
+    if _CANCEL_EXPLICIT_RE.search(n):
+        if not task_obj and _CANCEL_PROTECT_RE.search(n):
+            return False
+        return True
+    # "para ai" com gordura curta ("velho para ai"), sem objeto protegido
+    if re.search(r"\b(para|pare|parar)\s+(ai|ai mesmo|isso|tudo)\b", n) \
+            and not _CANCEL_PROTECT_RE.search(n):
+        return True
+    # "para" no fim de frase curta ("cancelando senhor para")
+    if re.search(r"\b(para|pare|parar)$", n) and len(words) <= 6 and not _CANCEL_PROTECT_RE.search(n):
+        return True
+    return False
 
 
 def _request_is_cancel(path):
@@ -509,6 +566,12 @@ def _cancel_current_task(reason="botao"):
         cancelled = bool(cancel_opencode())
     except Exception:
         cancelled = False
+    # sessao salva do OpenCode e limpa: depois de cancelar, a proxima fala comeca do zero
+    # (nao retoma sessao interrompida/poluida)
+    try:
+        reset_session()
+    except Exception as e:
+        debug("reset_session apos cancelar falhou: %s" % e)
     eng = _ENGINE[0]
     if eng is not None:
         if eng.job is not None:
@@ -1030,6 +1093,12 @@ def _open_local_target(target):
     t = normalize(target)
     if not t:
         return None
+    cr = _fast_crunchyroll_rule(t)
+    if cr is not None and re.search(r"\bcrunchy\s*roll\b", t):
+        try:
+            return run_local_action(cr, target)
+        except Exception as e:
+            debug("abrir busca Crunchyroll falhou: %s" % e)
     md = re.search(r"\b((?:[a-z0-9-]+\.)+[a-z]{2,}(?:\.[a-z]{2,})?(?:/[^\s]*)?)", raw)
     if md:
         try:
@@ -2608,6 +2677,16 @@ def local_command(text, now):
             return ("Pronto, chefe. Tela bloqueada.", None)
         except Exception:
             return None
+    # Crunchyroll/Dragon Ball: abre direto a busca da Crunchyroll no navegador, sem roteador/OpenCode
+    cr_act = _fast_crunchyroll_rule(n)
+    if cr_act is not None and _is_fast_local_action(cr_act, n):
+        try:
+            cr_resp = run_local_action(cr_act, orig)
+        except Exception as e:
+            debug("atalho Crunchyroll falhou: %s" % e)
+            cr_resp = None
+        if cr_resp:
+            return (cr_resp, None)
     # pesquisar na web localmente (abre o Google no navegador, sem OpenCode/tokens)
     m = re.search(r"\b(pesquisa|pesquisar|procura|procurar|busca|buscar)\b\s+(?:no google\s+|na web\s+|na internet\s+|por\s+)?(?:(?:pra|para)\s+mim\s+)?(?:me\s+)?(?:(?:sobre|a respeito de|acerca de)\s+)?(?:(?:um|uma)\s+)?(.+)$", orig, re.I)
     if m and 0 < len(m.group(2).strip()) <= 90:
@@ -4447,9 +4526,9 @@ _FAST_LOCAL_BLOCK_RE = re.compile(
     r"funciona|funcionar|explica|explicar|lembra|lembrar|entende|entender|pergunta|perguntei|"
     r"responde|responder|significa|porque|por que|como|quando|qual|quais|quem|onde|quanto)\b")
 _FAST_LOCAL_ACTIONS = {"tocar", "spotify", "pausar", "proxima", "anterior", "abrir_app", "fechar_app",
-                       "pesquisar", "tela_cheia_video", "navegador", "volume", "volume_app", "sequencia", "mensagem",
-                       "mover_monitor", "tecla", "desligar_pc", "reiniciar_pc", "cancelar_desligamento", "janela",
-                       "steam_instalar", "steam_cancelar_download"}
+                       "pesquisar", "crunchyroll", "tela_cheia_video", "navegador", "volume", "volume_app",
+                       "sequencia", "mensagem", "mover_monitor", "tecla", "desligar_pc", "reiniciar_pc",
+                       "cancelar_desligamento", "janela", "steam_instalar", "steam_cancelar_download"}
 
 
 _FAST_OPEN_RE = re.compile(
@@ -4808,6 +4887,37 @@ _FAST_STEAM_RE4 = re.compile(
     r"(?:baixa|baixar|instala|instalar)\s+"
     r"(?:(?:pra|para)\s+mim\s+)?(?:(?:o|a|um|uma|esse|essa)\s+)?(?:jogo\s+)?(.+?)"
     r"(?:\s+(?:pra mim|para mim|no pc|na steam|no computador|aqui|agora|por favor))?\s*$")
+_FAST_CRUNCHY_TERMS = [
+    (r"\b(?:dragon\s*ball\s+super|dragonball\s+super|db\s+super)\b", "Dragon Ball Super"),
+    (r"\b(?:dragon\s*ball\s+daima|dragonball\s+daima)\b", "Dragon Ball Daima"),
+    (r"\b(?:dragon\s*ball\s+gt|dragonball\s+gt)\b", "Dragon Ball GT"),
+    (r"\b(?:dragon\s*ball\s+z|dragonball\s+z)\b", "Dragon Ball Z"),
+    (r"\b(?:dragon\s*ball|dragonball)\b", "Dragon Ball"),
+]
+
+
+def _fast_crunchyroll_rule(n):
+    """Dragon Ball/Crunchyroll: abre direto a busca da Crunchyroll no navegador (sem OpenCode/automacao)."""
+    if not n:
+        return None
+    n = re.sub(r"[^a-z0-9 ]+$", "", str(n)).strip()
+    if not n or re.match(r"^(nao|nem)\b", n):
+        return None
+    termo = None
+    for pat, label in _FAST_CRUNCHY_TERMS:
+        if re.search(pat, n):
+            termo = label
+            break
+    if not termo:
+        return None
+    crunchy = bool(re.search(r"\bcrunchy\s*roll\b", n))
+    ep = bool(re.search(r"\b(episodio|episodios|anime|animes|serie|series|temporada|temporadas|assistir|assiste|"
+                        r"desenho|capitulo|capitulos)\b", n))
+    if not crunchy and not ep:
+        return None
+    return {"acao": "crunchyroll", "termo": termo}
+
+
 _FAST_STEAM_CANCEL_RE = re.compile(
     r"^(?:(?:jarvis|ei|oi|por favor|pode|da pra)[, ]+)*"
     r"(?:cancela|cancelar|cancele|para|parar|pare|aborta|abortar|aborte|interrompe|interromper|suspende|suspender)\s+"
@@ -4880,6 +4990,12 @@ def _fast_action_ok(a, n):
         return bool(re.search(r"\b(assistir|assiste|video|videos|episodio|anime|filme|serie|youtube|navegador)\b", n))
     if a == "pesquisar":
         return bool(re.search(r"\b(pesquis\w*|procur\w*|busc\w*)\b", n))
+    if a == "crunchyroll":
+        return bool(re.search(r"\b(crunchy\s*roll|dragon\s*ball|dragonball|db\s+super|episodio|episodios|anime|"
+                              r"animes|serie|series|temporada|temporadas|assistir|assiste|desenho)\b", n)) and \
+            bool(re.search(r"\b(abre|abra|abrir|procura|procurar|busca|buscar|pesquisa|pesquisar|assiste|assistir|"
+                           r"toca|tocar|coloca|colocar|poe|por|bota|botar|mostra|mostrar|quero|episodio|episodios|"
+                           r"ultimo|ultima|recente|recentes)\b", n))
     if a == "mover_monitor":
         return "monitor" in n and bool(re.search(
             r"\b(coloca|colocar|move|mover|manda|mandar|passa|passar|leva|levar|joga|jogar|deixa|deixar|deixe|poe|bota|"
@@ -5002,6 +5118,16 @@ def run_local_action(act, command):
         termo = str(act.get("termo") or command).strip()
         webbrowser.open("https://www.google.com/search?q=" + urllib.parse.quote_plus(termo), new=2)
         return "Pesquisando %s, chefe." % termo[:50]
+    if a == "crunchyroll":
+        import webbrowser, urllib.parse
+        termo = str(act.get("termo") or "Dragon Ball Super").strip()
+        try:
+            url = "https://www.crunchyroll.com/pt-br/search?q=" + urllib.parse.quote_plus(termo)
+            webbrowser.open(url, new=2)
+        except Exception as e:
+            log("Abrir busca da Crunchyroll falhou: %s" % e)
+            return "Não consegui abrir a Crunchyroll agora, chefe."
+        return "Abri a busca de %s na Crunchyroll no navegador, chefe." % termo
     if a == "tela_cheia_video":
         return video_fullscreen(bool(act.get("volume_max")))
     if a == "navegador":
@@ -5865,16 +5991,103 @@ def _kill_tree(pid):
         pass
 
 
+def _oc_api_json(method, path, *params, timeout=5.0):
+    """Chama a API local do servico OpenCode e devolve o JSON, ou None se falhar."""
+    try:
+        cli = OPENCODE
+        if not cli or not os.path.exists(cli):
+            return None
+        cmd = [cli, "api", str(method).lower(), path]
+        for p in params:
+            cmd += ["--param", str(p)]
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        out = (r.stdout or "").strip()
+        if not out:
+            return None
+        return json.loads(out)
+    except Exception as e:
+        debug("OpenCode API %s %s falhou: %s" % (method, path, e))
+        return None
+
+
+def _oc_interrupt_jarvis_sessions():
+    """Interrompe sessoes do agente Jarvis e limpa a fila delas no servico OpenCode.
+
+    Nunca toca em sessoes de outros agentes (ex.: build do harness). Serve para impedir que
+    uma sessao Jarvis cancelada/poluida continue ou seja retomada sozinha pelo servico."""
+    active = _oc_api_json("get", "/api/session/active")
+    adata = active.get("data") if isinstance(active, dict) else None
+    if not isinstance(adata, dict):
+        return 0
+    active_ids = set(str(k) for k in adata.keys())
+    lst = _oc_api_json("get", "/api/session", "limit=50")
+    rows = lst.get("data") if isinstance(lst, dict) else None
+    rows = rows if isinstance(rows, list) else []
+
+    def _is_jarvis(s):
+        return (str(s.get("agent") or "").lower() == "jarvis"
+                or str(s.get("title") or "") == "Jarvis (voz)")
+
+    by_id = {}
+    for s in rows:
+        if isinstance(s, dict) and s.get("id"):
+            by_id[str(s["id"])] = s
+    active_jarvis = []
+    for sid in active_ids:
+        s = by_id.get(sid)
+        if s is None:
+            info = _oc_api_json("get", "/api/session/%s" % sid)
+            s = info.get("data") if isinstance(info, dict) else None
+        if isinstance(s, dict) and _is_jarvis(s):
+            active_jarvis.append(sid)
+    recent_jarvis = [str(s["id"]) for s in rows if isinstance(s, dict) and s.get("id") and _is_jarvis(s)][:8]
+    touched = 0
+    for sid in list(dict.fromkeys(active_jarvis + recent_jarvis)):
+        if sid in active_ids:
+            _oc_api_json("post", "/api/session/%s/interrupt" % sid, "resume=false")
+            touched += 1
+        inbox = _oc_api_json("get", "/api/session/%s/inbox" % sid)
+        items = inbox.get("data") if isinstance(inbox, dict) else None
+        if isinstance(items, list):
+            for it in items:
+                iid = str(it.get("id") or "") if isinstance(it, dict) else ""
+                if iid:
+                    _oc_api_json("delete", "/api/session/%s/inbox/%s" % (sid, iid))
+                    touched += 1
+    return touched
+
+
+def _oc_startup_guard(delay=10.0):
+    """Depois de subir, limpa sessoes Jarvis que o servico OpenCode possa ter retomado sozinho."""
+    try:
+        time.sleep(float(delay))
+        n = _oc_interrupt_jarvis_sessions()
+        if n:
+            log("OpenCode: %d sessao(oes)/fila(s) Jarvis interrompida(s) na subida" % n)
+    except Exception as e:
+        debug("OpenCode guard na subida falhou: %s" % e)
+
+
 def cancel_opencode():
-    """Mata a arvore de processos do OpenCode e marca cancelamento (impede tentar outro modelo)."""
+    """Mata a arvore do processo OpenCode, interrompe sessoes Jarvis no servico e limpa a sessao salva."""
     global _oc_cancel_flag
     with _oc_lock:
         _oc_cancel_flag = True
         p = _oc_proc
-        if p is None or p.poll() is not None:
-            return False
-    _kill_tree(p.pid)
-    return True
+    killed = False
+    if p is not None and p.poll() is None:
+        _kill_tree(p.pid)
+        killed = True
+    try:
+        _oc_interrupt_jarvis_sessions()
+    except Exception as e:
+        debug("OpenCode: falha ao interromper sessoes Jarvis: %s" % e)
+    try:
+        reset_session()
+    except Exception as e:
+        debug("reset_session apos cancelar OpenCode falhou: %s" % e)
+    return killed
 
 
 _OC_QUOTA = object()
@@ -6103,15 +6316,23 @@ def _run_opencode_model(command, model, retry=True):
             except subprocess.TimeoutExpired:
                 _kill_tree(p.pid)
                 try:
+                    p.kill()
+                except Exception:
+                    pass
+                try:
                     out, err = p.communicate(timeout=5)
                 except Exception:
                     out, err = "", ""
+                reset_session(bucket)
                 log("OpenCode timeout (configurado: %ss)" % oc_timeout)
                 return "Desculpe, chefe, isso demorou demais e eu cancelei."
         else:
             out, err = p.communicate()
     except Exception as e:
         log("OpenCode erro ao executar: %s" % e)
+        if p is not None and p.poll() is None:
+            _kill_tree(p.pid)
+        reset_session(bucket)
         return "Desculpe, chefe, tive um problema ao rodar o assistente."
     finally:
         with _oc_lock:
@@ -6119,6 +6340,9 @@ def _run_opencode_model(command, model, retry=True):
                 _oc_proc = None
     if _CANCEL_TASK_FLAG or _oc_cancel_flag:
         log("OpenCode cancelado")
+        if p is not None and p.poll() is None:
+            _kill_tree(p.pid)
+        reset_session(bucket)
         return "Tarefa cancelada, chefe."
     out = out or ""
     err = err or ""
@@ -6138,11 +6362,10 @@ def _run_opencode_model(command, model, retry=True):
             part = ev.get("part") or {}
             if part.get("type") == "text" and part.get("text"):
                 texts.append(part["text"].strip())
-    if session_id:
-        _oc_save_session(st, bucket, session_id, today)
     text = " ".join(t for t in texts if t).strip()
     elapsed = time.time() - t0
     if not text:
+        reset_session(bucket)
         tail = (err or out)[-500:]
         log("OpenCode sem texto (modelo=%s, rc=%s, %.1fs): %s" % (model, p.returncode if p else "?", elapsed, tail.replace("\n", " ")))
         low = (err + " " + out).lower()
@@ -6157,6 +6380,8 @@ def _run_opencode_model(command, model, retry=True):
         if is_quota_text(low):
             return _OC_QUOTA
         return _OC_FAIL
+    if session_id:
+        _oc_save_session(st, bucket, session_id, today)
     log("OpenCode ok em %.1fs (modelo=%s, session=%s)" % (elapsed, model, session_id))
     debug("OpenCode texto: %r" % text)
     return text
@@ -6917,20 +7142,31 @@ class Engine:
                     ]))
                     self.follow_until = time.time() + 5
                     return None
+        if _is_cancel_command(n_cmd):
+            # cancelamento por voz/chat tem prioridade sobre roteamento e fila: nunca enfileira
+            had_job = self.job is not None and not self.job["done"].is_set()
+            cancelled = False
+            try:
+                cancelled = _cancel_current_task("comando de voz" if source == "microfone" else "chat")
+            except Exception as e:
+                log("Falha ao cancelar tarefa: %s" % e)
+            try:
+                if self.job is not None:
+                    self.job["cancel_requested"] = True
+                    self.job["done"].set()
+            except Exception:
+                pass
+            self.queued_command = None
+            speak("Cancelado, chefe." if (cancelled or had_job) else "Tarefas canceladas, chefe.")
+            if _AGENT_MODE_ACTIVE:
+                self.follow_until = time.time() + float(CFG.get("agent_followup_seconds", 45))
+            else:
+                self.follow_until = 0.0
+            return None
         if _AGENT_MODE_ACTIVE:
             # modo agente = foco total no dialogo; mas controles simples do PC (volume, mensagens, horas,
             # abrir/fechar app, musica, tecla, mover monitor, tela cheia, energia) funcionam locais na hora.
             # O resto continua indo para o OpenCode com pesquisa profunda.
-            if _is_cancel_command(n_cmd):
-                _cancel_current_task("comando de voz")
-                try:
-                    if self.job is not None:
-                        self.job["done"].set()
-                except Exception:
-                    pass
-                speak("Cancelado, chefe.")
-                self.follow_until = time.time() + float(CFG.get("agent_followup_seconds", 45))
-                return None
             _af_follow = time.time() + float(CFG.get("agent_followup_seconds", 45))
             # no modo agente, ESC e a tecla de sair: "aperta ESC" pelo celular/voz desativa o modo agente
             _af_key = _fast_key_rule(n_cmd)
@@ -6949,7 +7185,8 @@ class Engine:
                 speak(_af_ctrl[0])
                 self.follow_until = _af_follow
                 return None
-            _af_act = (_fast_steam_rule(n_cmd) or _fast_steam_cancel_rule(n_cmd) or _fast_power_rule(n_cmd) or _fast_monitor_rule(n_cmd)
+            _af_act = (_fast_steam_rule(n_cmd) or _fast_steam_cancel_rule(n_cmd) or _fast_crunchyroll_rule(n_cmd)
+                       or _fast_power_rule(n_cmd) or _fast_monitor_rule(n_cmd)
                        or _fast_screen_rule(n_cmd) or _fast_window_rule(n_cmd) or _fast_rule_action(n_cmd)
                        or _fast_media_rule(n_cmd) or _fast_key_rule(n_cmd))
             if _af_act is not None and _is_fast_local_action(_af_act, n_cmd):
@@ -7044,12 +7281,13 @@ class Engine:
         # volume e midia sao resolvidos pelo roteador local (~1 s) em vez de esperar a nuvem
         # (que pode levar dezenas de segundos). Tarefas complexas continuam indo para o OpenCode.
         _steam_pre = _fast_steam_rule(n_cmd) or _fast_steam_cancel_rule(n_cmd)
+        _crunchy_pre = _fast_crunchyroll_rule(n_cmd)
         if (oc_primary_now() and CFG.get("local_actions_when_primary", True) and not confirmed
                 and self.job is None and CFG.get("local_llm_enabled", True)
-                and (_fast_local_candidate(n_cmd) or _steam_pre is not None)):
-            fast_act = (_steam_pre or _fast_power_rule(n_cmd) or _fast_monitor_rule(n_cmd) or _fast_screen_rule(n_cmd)
-                        or _fast_window_rule(n_cmd) or _fast_rule_action(n_cmd) or _fast_media_rule(n_cmd)
-                        or _fast_key_rule(n_cmd))
+                and (_fast_local_candidate(n_cmd) or _steam_pre is not None or _crunchy_pre is not None)):
+            fast_act = (_crunchy_pre or _steam_pre or _fast_power_rule(n_cmd) or _fast_monitor_rule(n_cmd)
+                        or _fast_screen_rule(n_cmd) or _fast_window_rule(n_cmd) or _fast_rule_action(n_cmd)
+                        or _fast_media_rule(n_cmd) or _fast_key_rule(n_cmd))
             if fast_act is not None:
                 log("Atalho local por regra: %s %s" % (fast_act.get("acao"),
                                                        fast_act.get("nome") or fast_act.get("musica") or ""))
@@ -8193,6 +8431,7 @@ def main():
             cfg["input_device"] = int(args[args.index("--input-device") + 1])
         except Exception:
             pass
+    threading.Thread(target=_oc_startup_guard, daemon=True, name="oc-startup-guard").start()
     threading.Thread(target=_control_server, daemon=True, name="control").start()
     try:
         _start_phone_bridge(eng)
