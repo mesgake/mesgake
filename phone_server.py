@@ -384,6 +384,8 @@ class PhoneServer:
         from aiohttp import web
         app = web.Application()
         app.router.add_get("/", self._index)
+        app.router.add_get("/index.html", self._index)
+        app.router.add_get("/phone.html", self._index)
         app.router.add_get("/login", self._index)
         app.router.add_post("/login", self._login_post)
         app.router.add_post("/logout", self._logout)
@@ -407,9 +409,13 @@ class PhoneServer:
     async def _index(self, request):
         from aiohttp import web
         authed = _session_valid(request.cookies.get(COOKIE_NAME))
-        page = "phone.html" if authed else "phone_login.html"
+        page = "index.html" if authed else "phone_login.html"
+        path = os.path.join(BASE, page)
+        if authed and not os.path.exists(path):
+            page = "phone.html"
+            path = os.path.join(BASE, page)
         try:
-            with open(os.path.join(BASE, page), "r", encoding="utf-8") as f:
+            with open(path, "r", encoding="utf-8") as f:
                 html = f.read()
         except Exception as e:
             return web.Response(status=500, text="%s indisponivel: %s" % (page, e))
