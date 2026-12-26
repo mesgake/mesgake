@@ -561,18 +561,24 @@ def _cancel_current_task(reason="botao"):
     # libera o microfone na hora: se uma fala longa estava tocando, o mute durava o texto inteiro
     _MUTE_UNTIL = min(_MUTE_UNTIL, time.time() + 0.12)
     _CANCEL_TASK_FLAG = True
+    eng = _ENGINE[0]
+    had_job = bool(eng is not None and eng.job is not None and not eng.job["done"].is_set())
     cancelled = False
     try:
         cancelled = bool(cancel_opencode())
     except Exception:
         cancelled = False
-    # sessao salva do OpenCode e limpa: depois de cancelar, a proxima fala comeca do zero
-    # (nao retoma sessao interrompida/poluida)
-    try:
-        reset_session()
-    except Exception as e:
-        debug("reset_session apos cancelar falhou: %s" % e)
-    eng = _ENGINE[0]
+    # So limpa sessao/fila do OpenCode quando havia tarefa de verdade. Interromper apenas a fala
+    # (botao durante a resposta, "cancela" sem tarefa) NAO pode apagar o fio da conversa.
+    if cancelled or had_job:
+        try:
+            _oc_interrupt_jarvis_sessions()
+        except Exception as e:
+            debug("OpenCode: falha ao interromper sessoes Jarvis: %s" % e)
+        try:
+            reset_session()
+        except Exception as e:
+            debug("reset_session apos cancelar tarefa falhou: %s" % e)
     if eng is not None:
         if eng.job is not None:
             eng.job["cancel_requested"] = True
@@ -585,11 +591,11 @@ def _cancel_current_task(reason="botao"):
         pass
     # tira o overlay do estado "pensando" na hora (senao o botao/capsula ficam presos)
     ov_state("listening")
-    if cancelled:
+    if cancelled or had_job:
         log("Tarefa OpenCode cancelada (%s)" % reason)
     else:
         log("Interrupcao solicitada (%s); sem tarefa OpenCode ativa" % reason)
-    return cancelled
+    return bool(cancelled or had_job)
 
 
 def _control_server():
@@ -4282,7 +4288,8 @@ LOCAL_LLM_URL = "http://127.0.0.1:11434/api/chat"
 LOCAL_LLM_SYSTEM = ("Você é o Jarvis, assistente pessoal do usuário. Chame o usuário de chefe com moderação: "
                     "no máximo uma vez por resposta e nunca repetindo 'chefe' na mesma resposta. "
                     "Responda em português do Brasil, em até 3 frases curtas, sem markdown, sem listas, "
-                    "sem emojis e sem símbolos.")
+                    "sem emojis e sem símbolos. Use o histórico recente da conversa: respostas curtas como "
+                    "'sim', 'não', 'pode', 'esse' são respostas à sua última fala ou pergunta — continue de onde estavam.")
 PC_ACTION_RE = re.compile(r"\b(navegador|aba|pagina|video|videos|volume|player|janela|tela cheia|"
                           r"abr\w*|fech\w*|cri\w*|edit\w*|instal\w*|rod\w*|execut\w*|apag\w*|mov\w*|"
                           r"copi\w*|salv\w*|grav\w*|reinici\w*|deslig\w*|liga\w*|mud\w*|troc\w*|escrev\w*|"
@@ -4365,6 +4372,8 @@ ROUTER_SYSTEM = (
     "Abrir algo e dar play junto vira sequencia. "
     "Volume vale SO para o pedido atual: nunca repita volume/volume_app por causa do contexto de um pedido anterior; "
     "se o pedido atual nao falar de volume, nao mexa no volume. Se pedir dois volumes (ex.: Windows em 20% e Spotify em 100%), ajuste os dois com os valores ditos agora. "
+    "Se a mensagem atual for apenas uma resposta curta ou continuacao de conversa (ex.: 'sim', 'nao', 'pode', 'esse', 'o primeiro') sem pedido claro de acao, "
+    "responda {\"acao\":\"responder\",\"texto\":\"...\"} e NUNCA repita a acao anterior.\n"
     "Exemplos:\n"
     'Usuario: pesquisa Dragon Ball Super episodio novo -> {"acao":"pesquisar","termo":"Dragon Ball Super episodio novo"}\n'
     'Usuario: abre o navegador e pesquisa gatos -> {"acao":"sequencia","acoes":[{"acao":"abrir_app","nome":"navegador"},{"acao":"pesquisar","termo":"gatos"}]}\n'
@@ -4387,36 +4396,130 @@ ROUTER_SYSTEM = (
 
 
 _CONTEXT_FILE = os.path.join(BASE, "contexto_recente.json")
+_CONTEXT_LOCK = threading.Lock()
+_CONTEXT_MAX_TURNS = 12
+_CONTEXT_TEXT_LIMIT = 800
+# respostas que sao so falha/cancelamento nao entram no contexto (evita poluir a conversa)
+_TURN_SKIP_PREFIXES = ("Tarefa cancelada", "Desculpe, chefe, tive um erro",
+                       "Desculpe, chefe, não consegui processar", "Desculpe, chefe, não consegui concluir",
+                       "Desculpe, chefe, isso demorou demais", "Desculpe, chefe, tive um problema ao rodar",
+                       "Estou sem crédito nos modelos")
+
+
+def _clip_turn_text(text, limit=None):
+    """Limita o tamanho de um turno guardado, preservando o INICIO e o FIM (onde costuma vir a pergunta)."""
+    limit = int(limit or _CONTEXT_TEXT_LIMIT)
+    t = re.sub(r"\s+", " ", str(text or "")).strip()
+    if len(t) <= limit:
+        return t
+    head = max(0, limit - 5) // 2
+    tail = limit - head - 5
+    return t[:head].rstrip() + " ... " + t[-tail:].lstrip()
 
 
 def _load_context():
+    """Le contexto_recente.json no formato [[usuario, assistente], ...] (tolera dict/legado)."""
+    out = []
     try:
         with open(_CONTEXT_FILE, "r", encoding="utf-8") as f:
-            return [tuple(x) for x in json.load(f)][-12:]
+            raw = json.load(f)
+        if not isinstance(raw, list):
+            return []
+        for item in raw:
+            if isinstance(item, (list, tuple)) and len(item) == 2:
+                out.append((_clip_turn_text(item[0]), _clip_turn_text(item[1])))
+            elif isinstance(item, dict):
+                out.append((_clip_turn_text(item.get("user") or item.get("u") or ""),
+                            _clip_turn_text(item.get("assistant") or item.get("a") or "")))
     except Exception:
         return []
+    return [x for x in out if x[0] or x[1]][-_CONTEXT_MAX_TURNS:]
 
 
 _CONTEXT = _load_context()
 
 
-def remember_turn(user_text, assistant_text=""):
-    _CONTEXT.append((str(user_text or "")[:200], str(assistant_text or "")[:200]))
-    del _CONTEXT[:-12]
+def _save_context():
     try:
-        with open(_CONTEXT_FILE, "w", encoding="utf-8") as f:
-            json.dump([list(x) for x in _CONTEXT], f, ensure_ascii=False)
+        tmp = _CONTEXT_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump([[_clip_turn_text(u), _clip_turn_text(a)] for u, a in _CONTEXT], f, ensure_ascii=False)
+        os.replace(tmp, _CONTEXT_FILE)
     except Exception:
         pass
 
 
-def _route_context():
+def clear_context():
+    """Zera o contexto recente da conversa (usado por 'esquece a conversa' / nova conversa)."""
+    with _CONTEXT_LOCK:
+        _CONTEXT.clear()
+        _save_context()
+
+
+def remember_turn(user_text, assistant_text=""):
+    """Guarda um turno (usuario + resposta final do Jarvis) para TODOS os caminhos de resposta."""
+    u = _clip_turn_text(user_text)
+    a = _clip_turn_text(assistant_text)
+    if not u and not a:
+        return
+    with _CONTEXT_LOCK:
+        _CONTEXT.append((u, a))
+        del _CONTEXT[:-_CONTEXT_MAX_TURNS]
+        _save_context()
+
+
+def _context_lines(max_turns=8, max_chars=600):
+    """Linhas 'Usuário: ...' / 'Jarvis: ...' dos ultimos turnos (mais antigo -> mais recente)."""
+    with _CONTEXT_LOCK:
+        turns = list(_CONTEXT[-int(max_turns):])
     lines = []
-    for u, a in _CONTEXT:
+    for u, a in turns:
         if u:
-            lines.append("Usuario: %s" % u)
+            lines.append("Usuário: %s" % _clip_turn_text(u, max_chars))
         if a:
-            lines.append("Jarvis: %s" % a)
+            lines.append("Jarvis: %s" % _clip_turn_text(a, max_chars))
+    return lines
+
+
+def _context_messages(max_turns=6, max_chars=520):
+    """Historico no formato messages (user/assistant) para o Ollama local."""
+    with _CONTEXT_LOCK:
+        turns = list(_CONTEXT[-int(max_turns):])
+    msgs = []
+    for u, a in turns:
+        if u:
+            msgs.append({"role": "user", "content": _clip_turn_text(u, 300)})
+        if a:
+            msgs.append({"role": "assistant", "content": _clip_turn_text(a, max_chars)})
+    return msgs
+
+
+def _context_block_for_opencode(max_turns=8, max_chars=600):
+    """Bloco de contexto para injetar na mensagem do OpenCode (funciona mesmo em sessao nova/trocada)."""
+    lines = _context_lines(max_turns, max_chars)
+    if not lines:
+        return ""
+    return ("[Contexto recente da conversa (mais antigo -> mais recente). Continue de onde estavam: "
+            "se a mensagem atual for curta ou uma resposta direta (ex.: 'sim', 'não', 'pode', 'esse', "
+            "'o primeiro', 'é o jogo X que a gente tá fazendo'), ela responde à sua última fala ou pergunta acima; "
+            "não peça para repetir algo que já está aqui.]\n"
+            + "\n".join(lines) + "\n[Fim do contexto]")
+
+
+def _safe_context_messages(max_turns=6, max_chars=520):
+    try:
+        return _context_messages(max_turns, max_chars)
+    except Exception as e:
+        debug("contexto recente invalido (Ollama): %s" % e)
+        return []
+
+
+def _route_context():
+    try:
+        lines = _context_lines(8, 600)
+    except Exception as e:
+        debug("contexto recente invalido (roteador): %s" % e)
+        lines = []
     try:
         w = (pc_control_active() or {}).get("title") or ""
     except Exception:
@@ -5306,11 +5409,10 @@ def local_llm_answer(command):
         "stream": False,
         "keep_alive": str(CFG.get("local_llm_keep_alive", "15s")),
         "messages": [{"role": "system", "content": LOCAL_LLM_SYSTEM}]
-                    + [m for u, a in _CONTEXT for m in
-                       ([{"role": "user", "content": u}] if u else []) +
-                       ([{"role": "assistant", "content": a}] if a else [])]
+                    + _safe_context_messages(6, 520)
                     + [{"role": "user", "content": command}],
-        "options": {"num_predict": 160, "temperature": 0.6},
+        "options": {"num_predict": 160, "temperature": 0.6,
+                    "num_ctx": int(CFG.get("local_llm_num_ctx", 4096))},
     }
     req = urllib.request.Request(LOCAL_LLM_URL, data=json.dumps(payload).encode("utf-8"),
                                  headers={"Content-Type": "application/json"})
@@ -6070,24 +6172,19 @@ def _oc_startup_guard(delay=10.0):
 
 
 def cancel_opencode():
-    """Mata a arvore do processo OpenCode, interrompe sessoes Jarvis no servico e limpa a sessao salva."""
+    """Marca cancelamento e mata a arvore do OpenCode somente se houver tarefa viva.
+
+    Interrupcao so da fala (botao durante a resposta, sem tarefa rodando) nao mexe em sessao
+    nem em contexto: o fio da conversa fica preservado. Quando ha tarefa de verdade,
+    _cancel_current_task interrompe as sessoes Jarvis no servico e limpa a sessao salva."""
     global _oc_cancel_flag
     with _oc_lock:
         _oc_cancel_flag = True
         p = _oc_proc
-    killed = False
     if p is not None and p.poll() is None:
         _kill_tree(p.pid)
-        killed = True
-    try:
-        _oc_interrupt_jarvis_sessions()
-    except Exception as e:
-        debug("OpenCode: falha ao interromper sessoes Jarvis: %s" % e)
-    try:
-        reset_session()
-    except Exception as e:
-        debug("reset_session apos cancelar OpenCode falhou: %s" % e)
-    return killed
+        return True
+    return False
 
 
 _OC_QUOTA = object()
@@ -6287,6 +6384,15 @@ def _run_opencode_model(command, model, retry=True):
     now = datetime.datetime.now()
     msg = ("[Mensagem recebida por voz em %s, %s. Pode haver erros de transcrição; use o contexto.] %s"
            % (now.strftime("%d/%m/%Y %H:%M"), date_text(now), command))
+    _ctx_block = ""
+    try:
+        _ctx_block = _context_block_for_opencode()
+    except Exception as e:
+        debug("contexto recente invalido (OpenCode): %s" % e)
+    if _ctx_block:
+        # o contexto compartilhado vai junto em TODA chamada: cobre sessao nova, troca de modelo/bucket
+        # e falas que foram respondidas por atalho local, sem depender do historico interno do OpenCode
+        msg = _ctx_block + "\n" + msg
     if CFG.get("opencode_screen", False) and not _oc_model_skips_screen(model):
         try:
             import pc_control as pc
@@ -7180,6 +7286,15 @@ class Engine:
                 _af_ctrl = local_control_only(command, now)
             except Exception as e:
                 debug("Modo agente local_control_only: %s" % e)
+            if _af_ctrl is not None and _af_ctrl[0] and _af_ctrl[1] == "reset":
+                try:
+                    clear_context()
+                except Exception as e:
+                    debug("limpar contexto da conversa falhou (agente): %s" % e)
+                reset_session()
+                speak(_af_ctrl[0])
+                self.follow_until = 0.0
+                return None
             if _af_ctrl is not None and _af_ctrl[0] and _af_ctrl[1] in (None, "morning"):
                 remember_turn(command, _af_ctrl[0])
                 speak(_af_ctrl[0])
@@ -7268,7 +7383,18 @@ class Engine:
                     ov_send({"t": "quit"})
                 return "exit"
             if action == "reset":
+                try:
+                    clear_context()
+                except Exception as e:
+                    debug("limpar contexto da conversa falhou: %s" % e)
                 reset_session()
+                speak(resp, info=linfo)
+                self.follow_until = 0.0
+                return None
+            try:
+                remember_turn(command, resp)
+            except Exception as e:
+                debug("guardar contexto (local) falhou: %s" % e)
             speak(resp, info=linfo)
             if action == "morning":
                 # o briefing (clima + noticias + fotos/videos) chega em segundo plano; nao bloquear com follow-up
@@ -7326,6 +7452,10 @@ class Engine:
                 info = None
                 if media or looks_like_info(command):
                     info = {"title": command, "media": media}
+                try:
+                    remember_turn(command, spoken)
+                except Exception as e:
+                    debug("guardar contexto (cerebro local) falhou: %s" % e)
                 speak(spoken, info=info)
                 self.follow_until = (time.time() + follow) if asks_question(spoken) else 0.0
                 return None
@@ -7563,6 +7693,12 @@ class Engine:
             spoken, media = extract_media(raw)
             if not spoken:
                 spoken = "Aqui está, chefe."
+            try:
+                if job.get("command") and not str(raw).strip().startswith(_TURN_SKIP_PREFIXES):
+                    # toda resposta final (OpenCode/NIM/fallback local) entra no contexto compartilhado
+                    remember_turn(job.get("command", ""), spoken)
+            except Exception as e:
+                debug("guardar contexto da tarefa falhou: %s" % e)
             info = None
             if job.get("info_request") or media:
                 info = {"title": job.get("command", ""), "media": media}
