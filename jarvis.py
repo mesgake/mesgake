@@ -88,6 +88,7 @@ DEFAULT_CONFIG = {
     "vad_threshold": 0.5,
     "debug": False,
     "opencode_timeout": 0,
+    "opencode_warm_service": True,
     "opencode_only_free": True,
     "opencode_free_prefixes": ["nim/"],
     "opencode_screen_skip_prefixes": ["nim/"],
@@ -6160,8 +6161,51 @@ def _oc_interrupt_jarvis_sessions():
     return touched
 
 
+def _oc_service_start(timeout=10.0):
+    """Garante o servidor de fundo do OpenCode (modo quente) e devolve a URL, ou '' se falhar.
+
+    O `run` sem --standalone fala com esse servico e responde ~2x mais rapido (nao sobe um
+    servidor privado a cada chamada). Se o servico estiver fora, _run_opencode_model cai
+    para --standalone sem apagar a sessao salva."""
+    try:
+        if not OPENCODE:
+            return ""
+        r = subprocess.run([OPENCODE, "service", "start"], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=timeout,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        url = ""
+        for line in (r.stdout or "").splitlines():
+            line = line.strip()
+            if line.startswith("http://") or line.startswith("https://"):
+                url = line
+        if url:
+            return url
+        debug("OpenCode service start rc=%s out=%r err=%r" % (
+            r.returncode, (r.stdout or "")[:160], (r.stderr or "")[:160]))
+    except Exception as e:
+        debug("OpenCode service start falhou: %s" % e)
+    return ""
+
+
+def _oc_service_start_async():
+    """Sobe o servico de fundo em segundo plano (para as proximas chamadas ja sairem quentes)."""
+    if not (CFG.get("opencode_enabled", True) and CFG.get("opencode_warm_service", True)):
+        return
+    try:
+        threading.Thread(target=_oc_service_start, daemon=True, name="oc-service-start").start()
+    except Exception:
+        pass
+
+
 def _oc_startup_guard(delay=10.0):
-    """Depois de subir, limpa sessoes Jarvis que o servico OpenCode possa ter retomado sozinho."""
+    """Sobe o servico quente do OpenCode e limpa sessoes Jarvis que ele possa ter retomado sozinho."""
+    try:
+        if CFG.get("opencode_enabled", True) and CFG.get("opencode_warm_service", True):
+            url = _oc_service_start()
+            if url:
+                log("OpenCode: servico de fundo pronto (%s)" % url)
+    except Exception as e:
+        debug("OpenCode service start na subida falhou: %s" % e)
     try:
         time.sleep(float(delay))
         n = _oc_interrupt_jarvis_sessions()
@@ -6367,12 +6411,18 @@ def _oc_model_skips_screen(model):
     return any(m.startswith(str(p).strip().lower()) for p in prefixes if str(p).strip())
 
 
-def _run_opencode_model(command, model, retry=True):
+def _run_opencode_model(command, model, retry=True, standalone=False):
     global _oc_proc, _oc_cancel_flag
     st = load_state()
     today = datetime.date.today().isoformat()
     bucket = _oc_session_bucket(model)
-    cmd = [OPENCODE, "run", "--standalone", "--auto", "--agent", "jarvis", "--format", "json", "--title", "Jarvis (voz)"]
+    # modo quente (padrao): usa o servico de fundo do OpenCode em vez de subir um servidor
+    # privado a cada chamada (~2-3,5 s mais rapido). Em falha de conexao, repete com --standalone.
+    use_warm = bool(CFG.get("opencode_warm_service", True)) and not standalone
+    cmd = [OPENCODE, "run"]
+    if not use_warm:
+        cmd.append("--standalone")
+    cmd += ["--auto", "--agent", "jarvis", "--format", "json", "--title", "Jarvis (voz)"]
     if model:
         cmd += ["--model", model]
     idle_reset = float(CFG.get("session_idle_reset_minutes", 45)) * 60.0
@@ -6452,6 +6502,13 @@ def _run_opencode_model(command, model, retry=True):
         return "Tarefa cancelada, chefe."
     out = out or ""
     err = err or ""
+    low_io = (out + " " + err).lower()
+    if use_warm and ("could not reach server" in low_io or ("econnrefused" in low_io and "server" in low_io)):
+        # servico de fundo fora do ar (ex.: depois do modo gamer): nao mexe na sessao salva,
+        # so repete com servidor privado e tenta subir o servico de novo para a proxima chamada
+        log("OpenCode: servico de fundo indisponivel; repetindo com servidor privado (--standalone)")
+        _oc_service_start_async()
+        return _run_opencode_model(command, model, retry=retry, standalone=True)
     session_id = None
     texts = []
     for line in out.splitlines():
@@ -6482,7 +6539,7 @@ def _run_opencode_model(command, model, retry=True):
         # sessao invalida? tentar de novo com sessao nova
         if retry and ("session" in err.lower() or "not found" in err.lower()):
             reset_session(bucket)
-            return _run_opencode_model(command, model, retry=False)
+            return _run_opencode_model(command, model, retry=False, standalone=standalone)
         if is_quota_text(low):
             return _OC_QUOTA
         return _OC_FAIL
